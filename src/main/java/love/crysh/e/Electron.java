@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -17,7 +18,8 @@ import love.crysh.e.space.Axis3;
 
 public final class Electron {
     private static final Logger LOGGER = LoggerFactory.getLogger(Electron.class);
-    private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
+    private static final Path SAVES_DIRECTORY = Path.of("saves");
+    private static final String SAVE_NAME_PROPERTY = "electron.saveName";
     private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
     private static final String MAX_TICKS_PROPERTY = "electron.maxTicks";
 
@@ -33,14 +35,24 @@ public final class Electron {
     }
 
     public static void run() {
+        run(LocalDateTime.now());
+    }
+
+    static void run(LocalDateTime startedAt) {
+        String name = System.getProperty(SAVE_NAME_PROPERTY);
+        Path directory = SaveDirectory.resolve(SAVES_DIRECTORY, name, startedAt);
         try {
-            run(DEFAULT_AXIS_DIRECTORY);
+            run(directory, name == null);
         } catch (IOException e) {
             throw new UncheckedIOException("Axis3 lifecycle failed", e);
         }
     }
 
     public static void run(Path directory) throws IOException {
+        run(directory, false);
+    }
+
+    private static void run(Path directory, boolean requireNew) throws IOException {
         if (Thread.currentThread().isInterrupted()) {
             return;
         }
@@ -51,7 +63,8 @@ public final class Electron {
         Runtime.getRuntime().addShutdownHook(shutdownHook);
         try {
             run(() -> {
-                Axis3 axis = Axis3.open(directory, system);
+                LOGGER.info("Using save directory: {}", directory.normalize());
+                Axis3 axis = SaveDirectory.open(directory, requireNew, system);
                 ElectronTick.startTiming(tickCount, System.nanoTime());
                 return axis;
             }, ElectronTick::tick, shutdown, maxTicks);
