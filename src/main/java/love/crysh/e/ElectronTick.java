@@ -1,5 +1,7 @@
 package love.crysh.e;
 
+import java.nio.channels.ClosedByInterruptException;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -12,7 +14,7 @@ public final class ElectronTick {
 
     }
 
-    public static void tick(Axis3 axis) throws InterruptedException {
+    public static void tick(Axis3 axis) throws InterruptedException, ClosedByInterruptException {
         int tickCount = Electron.getTickCount();
 
         if (tickCount % 50 == 0) {
