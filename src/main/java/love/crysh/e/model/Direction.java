@@ -7,7 +7,9 @@ public enum Direction {
     POSITIVE_X(1, 0, 0),
     NEGATIVE_X(-1, 0, 0),
     POSITIVE_Z(0, 0, 1),
-    NEGATIVE_Z(0, 0, -1);
+    NEGATIVE_Z(0, 0, -1),
+    POSITIVE_Y(0, 1, 0),
+    NEGATIVE_Y(0, -1, 0);
 
     private final Vec3 vec;
 
@@ -59,6 +61,10 @@ public enum Direction {
                 return POSITIVE_X;
             case NEGATIVE_Z:
                 return POSITIVE_Z;
+            case POSITIVE_Y:
+                return NEGATIVE_Y;
+            case NEGATIVE_Y:
+                return POSITIVE_Y;
             default:
                 throw new AssertionError(this);
         }
@@ -73,6 +79,10 @@ public enum Direction {
             return POSITIVE_Z;
         if (NEGATIVE_Z.vec.equals(dir))
             return NEGATIVE_Z;
+        if (POSITIVE_Y.vec.equals(dir))
+            return POSITIVE_Y;
+        if (NEGATIVE_Y.vec.equals(dir))
+            return NEGATIVE_Y;
         throw new IllegalArgumentException("not a direction: " + dir);
     }
 }
