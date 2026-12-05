@@ -11,7 +11,7 @@ public final class ElectronTick {
         int tickCount = Electron.getTickCount();
 
         if (tickCount % 50 == 0) {
-            System.out.println("tick: %d".formatted(tickCount));
+            System.out.println("tick: %d pos: %s".formatted(tickCount, Entity.getVec3()));
         }
 
         Thread.sleep(50);
