@@ -1,0 +1,346 @@
+package love.crysh.e;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+public final class Axis3Regression {
+    private static final Vec3 A = Vec3.of(0, 0, 0);
+    private static final Vec3 B = Vec3.of(16, 0, 0);
+    private static final int SECTION_MAGIC = 0x31434553;
+    private static final int RECORD_HEADER_BYTES = 2 * Integer.BYTES;
+    private static final int SECTION_PAYLOAD_BYTES = 3 * Integer.BYTES + Section.WORD_COUNT * Long.BYTES;
+
+    private Axis3Regression() { }
+
+    public static void main(String[] args) throws Exception {
+        Path directory = Path.of(args[0]);
+        if (args.length == 2) {
+            FileSectionStore.CommitStep crash = FileSectionStore.CommitStep.valueOf(args[1]);
+            try (Axis3 axis = Axis3.open(directory, step -> {
+                if (step == crash) {
+                    Runtime.getRuntime().halt(37);
+                }
+            })) {
+                updateBatch(axis);
+                axis.save();
+            }
+            throw new AssertionError("Crash hook did not run");
+        }
+        sec3();
+        wrapping(directory.resolve("wrapping"));
+        saveAndReopen(directory.resolve("reopen"));
+        regionFailure(directory.resolve("region-failure"));
+        recoverCommit(directory.resolve("recover"));
+        processCrash(directory.resolve("crash"));
+        System.out.println("Axis3 regressions passed");
+    }
+
+    static void sec3() {
+        long[] words = new long[Section.WORD_COUNT];
+        words[0] = 1;
+        Section section = Section.of(words);
+        words[0] = 0;
+        check(section.trueCount() == 1 && section.get(A) && !section.isDirty(), "array input and count");
+        section.toLongArray()[0] = 0;
+        section.set(A, true);
+        check(section.get(A) && !section.isDirty(), "array output and no-op set");
+        section.set(Vec3.of(15, 15, 15), true);
+        section.set(A, false);
+        check(section.trueCount() == 1 && section.isDirty(), "count after set and clear");
+        section.clear();
+        check(section.isEmpty() && section.isDirty(), "whole section clear");
+    }
+
+    static void wrapping(Path directory) throws IOException {
+        Vec3 lo = Vec3.of(Integer.MIN_VALUE, 0, 0);
+        Vec3 hi = Vec3.of(Integer.MAX_VALUE, 0, 0);
+        SectionRegion region = new SectionRegion(SectionKey.ofBlock(lo), 1);
+        check(region.contains(SectionKey.ofBlock(hi)), "distance at the seam");
+        check(!region.contains(SectionKey.ofBlock(Vec3.of(Integer.MAX_VALUE, 16, 0))), "distance of diagonal");
+        for (int axis = 0; axis < 3; axis++) {
+            checkCaps(axis, 1);
+            checkCaps(axis, -1);
+        }
+        SectionRegion half = new SectionRegion(new SectionKey(0, 0, 0), 1 << 27);
+        check(half.contains(SectionKey.MIN, 0, 0) && !half.contains(SectionKey.MIN, SectionKey.MIN, 0), "half cycle");
+        check(new SectionRegion(new SectionKey(0, 0, 0), 232471925)
+                .contains(SectionKey.MIN, SectionKey.MIN, SectionKey.MIN), "full radius");
+        try (Axis3 space = Axis3.open(directory)) {
+            check(space.getCacheCapacity() == 4096, "default cache capacity");
+            space.set(lo, true);
+            space.set(hi, true);
+            space.save();
+        }
+        try (Axis3 space = Axis3.open(directory)) {
+            space.setCacheCapacity(0);
+            space.updateRegion(hi, 0);
+            space.updateRegion(lo, 0);
+            check(space.get(hi) && space.get(lo), "independent storage keys on both sides of the seam");
+            space.set(hi, false);
+            space.updateRegion(A, Integer.MAX_VALUE);
+            check(!space.get(hi) && space.get(lo), "dirty tombstone survives all-space preloading");
+            space.save();
+        }
+        try (Axis3 space = Axis3.open(directory)) {
+            check(!space.get(hi) && space.get(lo), "tombstone deleted only its own key");
+            expectIOException(() -> {
+                try (Axis3 second = Axis3.open(directory)) {
+                    second.get(A);
+                }
+            });
+        }
+    }
+
+    private static void checkCaps(int axis, int direction) throws IOException {
+        int[] oldCoordinates = {0, 0, 0};
+        int[] newCoordinates = {0, 0, 0};
+        oldCoordinates[axis] = direction == 1 ? SectionKey.MAX : SectionKey.MIN;
+        newCoordinates[axis] = direction == 1 ? SectionKey.MIN : SectionKey.MAX;
+        for (int radius = 0; radius <= 6; radius++) {
+            SectionRegion oldRegion = new SectionRegion(new SectionKey(oldCoordinates[0], oldCoordinates[1], oldCoordinates[2]), radius);
+            SectionRegion newRegion = new SectionRegion(new SectionKey(newCoordinates[0], newCoordinates[1], newCoordinates[2]), radius);
+            SectionRegion.Shift shift = newRegion.unitShiftFrom(oldRegion);
+            Set<SectionKey> incoming = new HashSet<>();
+            Set<SectionKey> outgoing = new HashSet<>();
+            Set<SectionKey> expectedIncoming = new HashSet<>();
+            Set<SectionKey> expectedOutgoing = new HashSet<>();
+            newRegion.forEachCap(shift, key -> check(incoming.add(key), "duplicate incoming key"));
+            oldRegion.forEachCap(shift.opposite(), key -> check(outgoing.add(key), "duplicate outgoing key"));
+            newRegion.forEach(key -> {
+                if (!oldRegion.contains(key)) {
+                    expectedIncoming.add(key);
+                }
+            });
+            oldRegion.forEach(key -> {
+                if (!newRegion.contains(key)) {
+                    expectedOutgoing.add(key);
+                }
+            });
+            check(incoming.equals(expectedIncoming) && outgoing.equals(expectedOutgoing), "wrap cap equals exact difference");
+        }
+    }
+
+    static void saveAndReopen(Path directory) throws IOException {
+        Map<Vec3, Boolean> expected = new HashMap<>();
+        Random random = new Random(71);
+        try (Axis3 space = Axis3.open(directory)) {
+            for (int x = 0; x < 10_100; x++) {
+                Vec3 key = Vec3.of(x * 16, 0, 0);
+                space.set(key, true);
+                expected.put(key, true);
+            }
+            space.save();
+            for (int i = 0; i < 1500; i++) {
+                int x = random.nextInt(10_200) - 50;
+                Vec3 key = Vec3.of(x * 16, 0, i % 3);
+                boolean value = random.nextBoolean();
+                space.set(key, value);
+                expected.put(key, value);
+                if (i % 101 == 0) {
+                    space.setCacheCapacity(i % 23);
+                    space.updateRegion(key, i % 37);
+                    space.save();
+                }
+                check(space.get(key) == value, "read own write");
+            }
+            space.setCacheCapacity(0);
+            Vec3 transientKey = Vec3.of(172_000, 0, 0);
+            space.set(transientKey, true);
+            space.set(transientKey, false);
+            expected.put(transientKey, false);
+        }
+        try (Axis3 space = Axis3.open(directory)) {
+            space.setCacheCapacity(5);
+            space.updateRegion(Vec3.of(50_000, 0, 0), 80);
+            for (Map.Entry<Vec3, Boolean> entry : expected.entrySet()) {
+                check(space.get(entry.getKey()) == entry.getValue(), "persisted mismatch at " + entry.getKey());
+            }
+            for (Vec3 key : expected.keySet()) {
+                space.set(key, false);
+            }
+            space.save();
+        }
+        try (Axis3 space = Axis3.open(directory)) {
+            space.updateRegion(A, Integer.MAX_VALUE);
+            for (Vec3 key : expected.keySet()) {
+                check(!space.get(key), "deleted index key returned: " + key);
+            }
+            space.set(A, true);
+        }
+        try (Axis3 space = Axis3.open(directory)) {
+            check(space.get(A), "tree could not be repopulated after whole index deletion");
+        }
+    }
+
+    static void regionFailure(Path directory) throws IOException {
+        Vec3 old = Vec3.of(160, 0, 0);
+        try (Axis3 space = Axis3.open(directory)) {
+            space.set(old, true);
+            space.save();
+            space.set(A, true);
+            space.save();
+            space.set(B, true);
+            space.save();
+        }
+        SectionRecord oldRecord = findSectionRecord(directory, old);
+        SectionRecord newRecord = findSectionRecord(directory, A);
+        SectionRecord badRecord = findSectionRecord(directory, B);
+        try (Axis3 space = Axis3.open(directory)) {
+            space.setCacheCapacity(0);
+            space.updateRegion(old, 0);
+            oldRecord.corrupt();
+            try {
+                badRecord.corrupt();
+                try {
+                    expectIOException(() -> space.updateRegion(A, 1));
+                    check(space.get(old), "failed move lost old active section");
+                    expectIOException(() -> space.set(B, false));
+                    newRecord.corrupt();
+                    try {
+                        expectIOException(() -> space.get(A));
+                    } finally {
+                        newRecord.restore();
+                    }
+                } finally {
+                    badRecord.restore();
+                }
+            } finally {
+                oldRecord.restore();
+            }
+            space.updateRegion(A, 1);
+            check(space.get(A) && space.get(B), "retry loads both sections");
+        }
+    }
+
+    static void recoverCommit(Path directory) throws IOException {
+        for (FileSectionStore.CommitStep step : FileSectionStore.CommitStep.values()) {
+            Path store = directory.resolve(step.name());
+            AtomicReference<FileSectionStore.CommitStep> failAt = new AtomicReference<>();
+            try (Axis3 axis = Axis3.open(store, current -> {
+                if (failAt.compareAndSet(current, null)) {
+                    throw new IOException("injected publication failure");
+                }
+            })) {
+                axis.set(B, true);
+                axis.save();
+                updateBatch(axis);
+                failAt.set(step);
+                expectIOException(axis::save);
+                check(axis.get(A) && !axis.get(B), "pending view keeps dirty contents");
+                expectIOException(() -> axis.set(A, false));
+                expectIOException(() -> axis.updateRegion(B, 0));
+                axis.setCacheCapacity(0);
+                axis.save();
+                axis.set(A, false);
+                axis.set(A, true);
+                axis.save();
+            }
+            try (Axis3 axis = Axis3.open(store)) {
+                check(axis.get(A) && !axis.get(B), "retry persists the complete batch");
+            }
+        }
+    }
+
+    static void processCrash(Path directory) throws IOException, InterruptedException {
+        for (FileSectionStore.CommitStep step : FileSectionStore.CommitStep.values()) {
+            Path store = directory.resolve(step.name());
+            try (Axis3 axis = Axis3.open(store)) {
+                axis.set(B, true);
+            }
+            String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+            String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+            Process child = new ProcessBuilder(java, "-cp", classpath, Axis3Regression.class.getName(),
+                    store.toString(), step.name()).inheritIO().start();
+            check(child.waitFor() == 37, "child exited at publication boundary");
+            try (Axis3 axis = Axis3.open(store)) {
+                boolean put = axis.get(A);
+                boolean delete = !axis.get(B);
+                check(put == delete, "reopen saw a mixed PUT and DELETE batch");
+                check(put == (step == FileSectionStore.CommitStep.AFTER_PUBLISH), "unexpected published root");
+            }
+        }
+    }
+
+    private static void updateBatch(Axis3 axis) throws IOException {
+        axis.set(A, true);
+        axis.set(B, false);
+    }
+
+    private static SectionRecord findSectionRecord(Path directory, Vec3 position) throws IOException {
+        SectionKey key = SectionKey.ofBlock(position);
+        SectionRecord match = null;
+        // The fixture writes each key once. Both layouts use the same record encoding.
+        try (Stream<Path> files = Files.list(directory)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN);
+                int checksumDistance = RECORD_HEADER_BYTES + SECTION_PAYLOAD_BYTES;
+                int lastStart = data.limit() - checksumDistance - Integer.BYTES;
+                for (int offset = 0; offset <= lastStart; offset++) {
+                    if (data.getInt(offset) != SECTION_MAGIC || data.getInt(offset + 4) != SECTION_PAYLOAD_BYTES) {
+                        continue;
+                    }
+                    int payload = offset + RECORD_HEADER_BYTES;
+                    if (!key.matches(data.getInt(payload), data.getInt(payload + 4), data.getInt(payload + 8))) {
+                        continue;
+                    }
+                    int checksumOffset = offset + checksumDistance;
+                    check(match == null, "multiple fixture records for " + key);
+                    match = new SectionRecord(file, checksumOffset, data.get(checksumOffset));
+                }
+            }
+        }
+        check(match != null, "fixture record not found for " + key);
+        return match;
+    }
+
+    private record SectionRecord(Path file, long checksumOffset, byte checksumByte) {
+        void corrupt() throws IOException {
+            writeChecksumByte((byte) ~checksumByte);
+        }
+
+        void restore() throws IOException {
+            writeChecksumByte(checksumByte);
+        }
+
+        private void writeChecksumByte(byte value) throws IOException {
+            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+                ByteBuffer byteToWrite = ByteBuffer.wrap(new byte[] { value });
+                while (byteToWrite.hasRemaining()) {
+                    channel.write(byteToWrite, checksumOffset + byteToWrite.position());
+                }
+            }
+        }
+    }
+
+    private static void expectIOException(IOAction action) throws IOException {
+        try {
+            action.run();
+        } catch (IOException expected) {
+            return;
+        }
+        throw new AssertionError("Expected IOException");
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    @FunctionalInterface
+    private interface IOAction {
+        void run() throws IOException;
+    }
+}
