@@ -101,7 +101,7 @@ public final class Section {
         return new Section(words);
     }
 
-    static Section generate(SectionKey key) {
+    static Section generate(SectionKey key, BlockSystem blockSystem) {
         int baseX = key.x() * SIZE;
         int baseY = key.y() * SIZE;
         int baseZ = key.z() * SIZE;
@@ -109,7 +109,7 @@ public final class Section {
         for (int z = 0; z < SIZE; z++) {
             for (int y = 0; y < SIZE; y++) {
                 for (int x = 0; x < SIZE; x++) {
-                    if (BlockSystem.filllock(baseX + x, baseY + y, baseZ + z)) {
+                    if (blockSystem.fillBlock(baseX + x, baseY + y, baseZ + z)) {
                         int index = localIndex(x, y, z);
                         words[index >>> 6] |= 1L << (index & 63);
                     }

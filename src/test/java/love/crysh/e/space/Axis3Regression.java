@@ -3,6 +3,7 @@ package love.crysh.e.space;
 import love.crysh.e.coordinate.SectionKey;
 import love.crysh.e.coordinate.Vec3;
 import love.crysh.e.internal.storage.FileSectionStore;
+import love.crysh.e.model.FlatSystem;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -37,7 +38,7 @@ public final class Axis3Regression {
         Path directory = Path.of(args[0]);
         if (args.length == 2) {
             FileSectionStore.CommitStep crash = FileSectionStore.CommitStep.valueOf(args[1]);
-            try (Axis3 axis = Axis3.open(directory, step -> {
+            try (Axis3 axis = Axis3.open(directory, FlatSystem.class, step -> {
                 if (step == crash) {
                     Runtime.getRuntime().halt(37);
                 }
@@ -88,13 +89,13 @@ public final class Axis3Regression {
         check(half.contains(SectionKey.MIN, 0, 0) && !half.contains(SectionKey.MIN, SectionKey.MIN, 0), "half cycle");
         check(new SectionRegion(new SectionKey(0, 0, 0), 232471925)
                 .contains(SectionKey.MIN, SectionKey.MIN, SectionKey.MIN), "full radius");
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             check(space.getCacheCapacity() == 4096, "default cache capacity");
             space.set(lo, true);
             space.set(hi, true);
             space.save();
         }
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             space.setCacheCapacity(0);
             space.updateRegion(hi, 0);
             space.updateRegion(lo, 0);
@@ -104,10 +105,10 @@ public final class Axis3Regression {
             check(!space.get(hi) && space.get(lo), "dirty empty override survives all-space preloading");
             space.save();
         }
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             check(!space.get(hi) && space.get(lo), "empty override affects only its own key");
             expectIOException(() -> {
-                try (Axis3 second = Axis3.open(directory)) {
+                try (Axis3 second = Axis3.open(directory, FlatSystem.class)) {
                     second.get(A);
                 }
             });
@@ -146,7 +147,7 @@ public final class Axis3Regression {
     static void saveAndReopen(Path directory) throws IOException {
         Map<Vec3, Boolean> expected = new HashMap<>();
         Random random = new Random(71);
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             for (int x = 0; x < 10_100; x++) {
                 Vec3 key = Vec3.of(x * 16, 0, 0);
                 space.set(key, true);
@@ -172,7 +173,7 @@ public final class Axis3Regression {
             space.set(transientKey, false);
             expected.put(transientKey, false);
         }
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             space.setCacheCapacity(5);
             space.updateRegion(Vec3.of(50_000, 0, 0), 80);
             for (Map.Entry<Vec3, Boolean> entry : expected.entrySet()) {
@@ -183,21 +184,21 @@ public final class Axis3Regression {
             }
             space.save();
         }
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             space.updateRegion(A, Integer.MAX_VALUE);
             for (Vec3 key : expected.keySet()) {
                 check(!space.get(key), "cleared block returned: " + key);
             }
             space.set(A, true);
         }
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             check(space.get(A), "tree could not be updated after clearing the blocks");
         }
     }
 
     static void regionFailure(Path directory) throws IOException {
         Vec3 old = Vec3.of(160, 0, 0);
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             space.set(old, true);
             space.save();
             space.set(A, true);
@@ -208,7 +209,7 @@ public final class Axis3Regression {
         SectionRecord oldRecord = findSectionRecord(directory, old);
         SectionRecord newRecord = findSectionRecord(directory, A);
         SectionRecord badRecord = findSectionRecord(directory, B);
-        try (Axis3 space = Axis3.open(directory)) {
+        try (Axis3 space = Axis3.open(directory, FlatSystem.class)) {
             space.setCacheCapacity(0);
             space.updateRegion(old, 0);
             oldRecord.corrupt();
@@ -239,7 +240,7 @@ public final class Axis3Regression {
         for (FileSectionStore.CommitStep step : FileSectionStore.CommitStep.values()) {
             Path store = directory.resolve(step.name());
             AtomicReference<FileSectionStore.CommitStep> failAt = new AtomicReference<>();
-            try (Axis3 axis = Axis3.open(store, current -> {
+            try (Axis3 axis = Axis3.open(store, FlatSystem.class, current -> {
                 if (failAt.compareAndSet(current, null)) {
                     throw new IOException("injected publication failure");
                 }
@@ -257,7 +258,7 @@ public final class Axis3Regression {
                 axis.setCacheCapacity(0);
                 axis.save();
             }
-            try (Axis3 axis = Axis3.open(store)) {
+            try (Axis3 axis = Axis3.open(store, FlatSystem.class)) {
                 check(!axis.get(A) && axis.get(B) && axis.get(Vec3.of(32, 0, 0)),
                         "retry must preserve changes made after the failed batch");
             }
@@ -271,7 +272,7 @@ public final class Axis3Regression {
         AtomicBoolean pause = new AtomicBoolean();
         CountDownLatch beforeWrite = new CountDownLatch(1);
         CountDownLatch resume = new CountDownLatch(1);
-        try (Axis3 axis = Axis3.open(directory, step -> {
+        try (Axis3 axis = Axis3.open(directory, FlatSystem.class, step -> {
             if (step == FileSectionStore.CommitStep.BEFORE_WRITE && pause.compareAndSet(true, false)) {
                 beforeWrite.countDown();
                 try {
@@ -318,14 +319,14 @@ public final class Axis3Regression {
         List<Long> savedFirstWords = findSectionRecords(directory, A).stream()
                 .map(SectionRecord::firstWord).sorted().toList();
         check(savedFirstWords.equals(List.of(0L, 1L)), "the frozen and empty bitmaps must be written separately");
-        try (Axis3 axis = Axis3.open(directory)) {
+        try (Axis3 axis = Axis3.open(directory, FlatSystem.class)) {
             check(!axis.get(A) && !axis.get(otherBit) && axis.get(B) && axis.get(cold) && axis.get(later)
                     && axis.get(Vec3.of(16000 + 16 * 519, 0, 0)), "both batches survive reopen");
         }
     }
 
     static void failedClose(Path directory) throws IOException {
-        Axis3 axis = Axis3.open(directory, step -> {
+        Axis3 axis = Axis3.open(directory, FlatSystem.class, step -> {
             if (step == FileSectionStore.CommitStep.BEFORE_PUBLISH) {
                 throw new IOException("injected final save failure");
             }
@@ -333,11 +334,11 @@ public final class Axis3Regression {
         axis.set(A, true);
         expectIOException(axis::close);
         axis.close();
-        try (Axis3 reopened = Axis3.open(directory)) {
+        try (Axis3 reopened = Axis3.open(directory, FlatSystem.class)) {
             check(!reopened.get(A), "failed close releases the lock and keeps the old root");
             reopened.set(B, true);
         }
-        try (Axis3 reopened = Axis3.open(directory)) {
+        try (Axis3 reopened = Axis3.open(directory, FlatSystem.class)) {
             check(reopened.get(B), "the store remains writable after a failed close");
         }
     }
@@ -345,7 +346,7 @@ public final class Axis3Regression {
     static void processCrash(Path directory) throws IOException, InterruptedException {
         for (FileSectionStore.CommitStep step : FileSectionStore.CommitStep.values()) {
             Path store = directory.resolve(step.name());
-            try (Axis3 axis = Axis3.open(store)) {
+            try (Axis3 axis = Axis3.open(store, FlatSystem.class)) {
                 axis.set(B, true);
             }
             String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
@@ -353,7 +354,7 @@ public final class Axis3Regression {
             Process child = new ProcessBuilder(java, "-cp", classpath, Axis3Regression.class.getName(),
                     store.toString(), step.name()).inheritIO().start();
             check(child.waitFor() == 37, "child exited at publication boundary");
-            try (Axis3 axis = Axis3.open(store)) {
+            try (Axis3 axis = Axis3.open(store, FlatSystem.class)) {
                 boolean put = axis.get(A);
                 boolean clear = !axis.get(B);
                 check(put == clear, "reopen saw a partial batch");

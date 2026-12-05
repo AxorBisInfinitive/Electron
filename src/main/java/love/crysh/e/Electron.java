@@ -10,6 +10,8 @@ import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import love.crysh.e.model.BlockSystem;
+import love.crysh.e.model.FlatSystem;
 import love.crysh.e.space.Axis3;
 
 public final class Electron {
@@ -17,6 +19,8 @@ public final class Electron {
     private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
     private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(5);
     private static final long SHUTDOWN_WAIT_MILLIS = 10_000;
+
+    private static final Class<? extends BlockSystem> system = FlatSystem.class;
 
     private static volatile int tickCount;
 
@@ -51,7 +55,7 @@ public final class Electron {
             }
         }, "electron-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
-        try (Axis3 axis = Axis3.open(directory)) {
+        try (Axis3 axis = Axis3.open(directory, system)) {
             long lastRequest = System.nanoTime();
             while (!Thread.currentThread().isInterrupted()) {
                 long now = System.nanoTime();

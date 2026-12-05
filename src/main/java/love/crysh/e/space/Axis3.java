@@ -4,8 +4,10 @@ import love.crysh.e.coordinate.SectionKey;
 import love.crysh.e.coordinate.Vec3;
 import love.crysh.e.internal.storage.FileSectionStore;
 import love.crysh.e.internal.storage.FileSectionStore.ReadSession;
+import love.crysh.e.model.BlockSystem;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -27,6 +29,7 @@ public final class Axis3 implements AutoCloseable {
 
     private final SaveIo io;
     private final ReadSession reader;
+    private final BlockSystem blockSystem;
     private final SectionMap residents = new SectionMap();
     private final LinkedHashMap<SectionKey, Entry> cache = new LinkedHashMap<>(16, 0.75f, true);
     private Map<SectionKey, long[]> pending = new LinkedHashMap<>();
@@ -38,21 +41,36 @@ public final class Axis3 implements AutoCloseable {
     private int cacheCapacity = DEFAULT_CACHE_CAPACITY;
     private boolean closed;
 
-    private Axis3(SaveIo io) {
+    private Axis3(SaveIo io, BlockSystem blockSystem) {
         this.io = io;
         this.reader = io.reader();
+        this.blockSystem = blockSystem;
     }
 
     /**
      * Opens an existing store or initializes a store with no saved terrain overrides.
+     * The supplied class is instantiated once using its public no-argument constructor.
+     *
+     * @throws IllegalArgumentException if the block system cannot be instantiated
      */
-    public static Axis3 open(Path directory) throws IOException {
-        return open(directory, step -> {
+    public static Axis3 open(Path directory, Class<? extends BlockSystem> systemClass) throws IOException {
+        return open(directory, systemClass, step -> {
         });
     }
 
-    static Axis3 open(Path directory, FileSectionStore.CommitHook hook) throws IOException {
-        return new Axis3(SaveIo.open(Objects.requireNonNull(directory), hook));
+    static Axis3 open(Path directory, Class<? extends BlockSystem> systemClass, FileSectionStore.CommitHook hook)
+            throws IOException {
+        Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(systemClass, "systemClass");
+        BlockSystem blockSystem;
+        try {
+            blockSystem = systemClass.getConstructor().newInstance();
+        } catch (ReflectiveOperationException failure) {
+            Throwable cause = failure instanceof InvocationTargetException invocation ? invocation.getCause() : failure;
+            throw new IllegalArgumentException("Could not instantiate block system " + systemClass.getName()
+                    + " using its public no-argument constructor", cause);
+        }
+        return new Axis3(SaveIo.open(directory, hook), blockSystem);
     }
 
     public boolean get(Vec3 position) throws IOException {
@@ -303,7 +321,7 @@ public final class Axis3 implements AutoCloseable {
         Section stored = isActive(key) ? null : readSection(key);
         Entry entry = stored != null
                 ? new Entry(key, stored, true)
-                : new Entry(key, Section.generate(key), false);
+                : new Entry(key, Section.generate(key, blockSystem), false);
         if (cacheCapacity != 0) {
             putInCache(entry);
             last = entry;

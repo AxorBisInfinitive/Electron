@@ -1,10 +1,8 @@
 package love.crysh.e.model;
 
-public final class BlockSystem {
-    private BlockSystem() {
-    }
-
-    public static boolean filllock(int x, int y, int z) {
-        return y < 0;
-    }
+public interface BlockSystem {
+    /**
+     * Returns whether a world block is solid. Results must be stable for the same coordinates.
+     */
+    boolean fillBlock(int x, int y, int z);
 }
