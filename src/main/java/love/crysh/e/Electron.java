@@ -18,7 +18,7 @@ import love.crysh.e.space.Axis3;
 public final class Electron {
     private static final Logger LOGGER = LoggerFactory.getLogger(Electron.class);
     private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
-    private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(5);
+    private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
 
     private static final Class<? extends BlockSystem> system = FlatSystem.class;
 
