@@ -6,6 +6,7 @@ import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,7 +19,6 @@ public final class Electron {
     private static final Logger LOGGER = LoggerFactory.getLogger(Electron.class);
     private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
     private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(5);
-    private static final long SHUTDOWN_WAIT_MILLIS = 10_000;
 
     private static final Class<? extends BlockSystem> system = FlatSystem.class;
 
@@ -44,20 +44,24 @@ public final class Electron {
             return;
         }
 
-        Thread owner = Thread.currentThread();
-        CountDownLatch stopped = new CountDownLatch(1);
-        Thread shutdownHook = new Thread(() -> {
-            owner.interrupt();
-            try {
-                stopped.await(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }, "electron-shutdown");
+        Shutdown shutdown = new Shutdown();
+        Thread shutdownHook = new Thread(shutdown::requestAndWait, "electron-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
-        try (Axis3 axis = Axis3.open(directory, system)) {
+        try {
+            run(() -> Axis3.open(directory, system), ElectronTick::tick, shutdown);
+        } finally {
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+            } catch (IllegalStateException e) {
+                // The JVM is already running its shutdown hooks.
+            }
+        }
+    }
+
+    static void run(AxisOpener opener, Tick tick, Shutdown shutdown) throws IOException {
+        try (Axis3 axis = opener.open()) {
             long lastRequest = System.nanoTime();
-            while (!Thread.currentThread().isInterrupted()) {
+            while (!shutdown.isRequested() && !Thread.currentThread().isInterrupted()) {
                 long now = System.nanoTime();
                 if (now - lastRequest >= SAVE_INTERVAL_NANOS) {
                     axis.requestSave();
@@ -68,11 +72,11 @@ public final class Electron {
                 } catch (IOException e) {
                     LOGGER.warn("Axis3 background save failed", e);
                 }
-                if (Thread.currentThread().isInterrupted()) {
+                if (shutdown.isRequested() || Thread.currentThread().isInterrupted()) {
                     break;
                 }
                 try {
-                    ElectronTick.tick(axis);
+                    tick.run(axis);
                 } catch (ClosedByInterruptException e) {
                     if (!Thread.currentThread().isInterrupted()) {
                         throw e;
@@ -81,12 +85,50 @@ public final class Electron {
                 }
                 tickCount++;
             }
+        } catch (IOException | RuntimeException | Error failure) {
+            if (shutdown.isRequested()) {
+                LOGGER.error("Electron failed during shutdown", failure);
+            }
+            throw failure;
         } finally {
-            stopped.countDown();
+            shutdown.stopped.countDown();
+        }
+    }
+
+    @FunctionalInterface
+    interface AxisOpener {
+        Axis3 open() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface Tick {
+        void run(Axis3 axis) throws IOException;
+    }
+
+    static final class Shutdown {
+        private final AtomicBoolean stopRequested = new AtomicBoolean();
+        private final CountDownLatch stopped = new CountDownLatch(1);
+
+        boolean isRequested() {
+            return stopRequested.get();
+        }
+
+        void requestAndWait() {
+            stopRequested.set(true);
+            boolean interrupted = false;
             try {
-                Runtime.getRuntime().removeShutdownHook(shutdownHook);
-            } catch (IllegalStateException e) {
-                // The JVM is already running its shutdown hooks.
+                while (true) {
+                    try {
+                        stopped.await();
+                        return;
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
