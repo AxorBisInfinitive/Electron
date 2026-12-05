@@ -11,8 +11,10 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -99,11 +101,11 @@ public final class Axis3Regression {
             check(space.get(hi) && space.get(lo), "independent storage keys on both sides of the seam");
             space.set(hi, false);
             space.updateRegion(A, Integer.MAX_VALUE);
-            check(!space.get(hi) && space.get(lo), "dirty tombstone survives all-space preloading");
+            check(!space.get(hi) && space.get(lo), "dirty empty override survives all-space preloading");
             space.save();
         }
         try (Axis3 space = Axis3.open(directory)) {
-            check(!space.get(hi) && space.get(lo), "tombstone deleted only its own key");
+            check(!space.get(hi) && space.get(lo), "empty override affects only its own key");
             expectIOException(() -> {
                 try (Axis3 second = Axis3.open(directory)) {
                     second.get(A);
@@ -184,12 +186,12 @@ public final class Axis3Regression {
         try (Axis3 space = Axis3.open(directory)) {
             space.updateRegion(A, Integer.MAX_VALUE);
             for (Vec3 key : expected.keySet()) {
-                check(!space.get(key), "deleted index key returned: " + key);
+                check(!space.get(key), "cleared block returned: " + key);
             }
             space.set(A, true);
         }
         try (Axis3 space = Axis3.open(directory)) {
-            check(space.get(A), "tree could not be repopulated after whole index deletion");
+            check(space.get(A), "tree could not be updated after clearing the blocks");
         }
     }
 
@@ -306,19 +308,16 @@ public final class Axis3Regression {
                 axis.requestSave();
                 axis.serviceSaves();
                 check(!axis.get(A) && axis.get(B) && axis.get(cold) && axis.get(later),
-                        "live writes, tombstones and cold reads remain accessible while the writer is blocked");
+                        "live writes, empty overrides and cold reads remain accessible while the writer is blocked");
             } finally {
                 resume.countDown();
             }
             axis.save();
             check(!axis.get(A) && !axis.get(otherBit) && axis.get(B), "the final barrier commits the later changes");
         }
-        // The only PUT for A belongs to the first batch. The later batch writes a DELETE.
-        SectionRecord frozen = findSectionRecord(directory, A);
-        byte[] contents = Files.readAllBytes(frozen.file);
-        int firstWordOffset = (int) frozen.checksumOffset - Section.WORD_COUNT * Long.BYTES;
-        check(ByteBuffer.wrap(contents).order(ByteOrder.LITTLE_ENDIAN).getLong(firstWordOffset) == 1,
-                "the pre-encoding edits must not mutate the frozen bitmap");
+        List<Long> savedFirstWords = findSectionRecords(directory, A).stream()
+                .map(SectionRecord::firstWord).sorted().toList();
+        check(savedFirstWords.equals(List.of(0L, 1L)), "the frozen and empty bitmaps must be written separately");
         try (Axis3 axis = Axis3.open(directory)) {
             check(!axis.get(A) && !axis.get(otherBit) && axis.get(B) && axis.get(cold) && axis.get(later)
                     && axis.get(Vec3.of(16000 + 16 * 519, 0, 0)), "both batches survive reopen");
@@ -356,8 +355,8 @@ public final class Axis3Regression {
             check(child.waitFor() == 37, "child exited at publication boundary");
             try (Axis3 axis = Axis3.open(store)) {
                 boolean put = axis.get(A);
-                boolean delete = !axis.get(B);
-                check(put == delete, "reopen saw a mixed PUT and DELETE batch");
+                boolean clear = !axis.get(B);
+                check(put == clear, "reopen saw a partial batch");
                 check(put == (step == FileSectionStore.CommitStep.AFTER_PUBLISH), "unexpected published root");
             }
         }
@@ -369,9 +368,14 @@ public final class Axis3Regression {
     }
 
     private static SectionRecord findSectionRecord(Path directory, Vec3 position) throws IOException {
+        List<SectionRecord> records = findSectionRecords(directory, position);
+        check(records.size() == 1, "expected one fixture record for " + SectionKey.ofBlock(position));
+        return records.getFirst();
+    }
+
+    private static List<SectionRecord> findSectionRecords(Path directory, Vec3 position) throws IOException {
         SectionKey key = SectionKey.ofBlock(position);
-        SectionRecord match = null;
-        // The fixture writes each key once. Both layouts use the same record encoding.
+        List<SectionRecord> matches = new ArrayList<>();
         try (Stream<Path> files = Files.list(directory)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
                 ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN);
@@ -386,16 +390,15 @@ public final class Axis3Regression {
                         continue;
                     }
                     int checksumOffset = offset + checksumDistance;
-                    check(match == null, "multiple fixture records for " + key);
-                    match = new SectionRecord(file, checksumOffset, data.get(checksumOffset));
+                    matches.add(new SectionRecord(file, checksumOffset, data.get(checksumOffset),
+                            data.getLong(checksumOffset - Section.WORD_COUNT * Long.BYTES)));
                 }
             }
         }
-        check(match != null, "fixture record not found for " + key);
-        return match;
+        return matches;
     }
 
-    private record SectionRecord(Path file, long checksumOffset, byte checksumByte) {
+    private record SectionRecord(Path file, long checksumOffset, byte checksumByte, long firstWord) {
         void corrupt() throws IOException {
             writeChecksumByte((byte) ~checksumByte);
         }

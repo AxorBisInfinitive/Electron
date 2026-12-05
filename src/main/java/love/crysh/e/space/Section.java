@@ -1,5 +1,7 @@
 package love.crysh.e.space;
 
+import love.crysh.e.BlockSystem;
+import love.crysh.e.coordinate.SectionKey;
 import love.crysh.e.coordinate.Vec3;
 
 import java.util.Arrays;
@@ -96,6 +98,24 @@ public final class Section {
     }
 
     static Section fromStoredWords(long[] words) {
+        return new Section(words);
+    }
+
+    static Section generate(SectionKey key) {
+        int baseX = key.x() * SIZE;
+        int baseY = key.y() * SIZE;
+        int baseZ = key.z() * SIZE;
+        long[] words = new long[WORD_COUNT];
+        for (int z = 0; z < SIZE; z++) {
+            for (int y = 0; y < SIZE; y++) {
+                for (int x = 0; x < SIZE; x++) {
+                    if (BlockSystem.filllock(baseX + x, baseY + y, baseZ + z)) {
+                        int index = localIndex(x, y, z);
+                        words[index >>> 6] |= 1L << (index & 63);
+                    }
+                }
+            }
+        }
         return new Section(words);
     }
 

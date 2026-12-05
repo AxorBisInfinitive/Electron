@@ -1,14 +1,94 @@
 package love.crysh.e.space;
 
+import love.crysh.e.coordinate.SectionKey;
+import love.crysh.e.coordinate.Vec3;
+import love.crysh.e.internal.storage.FileSectionStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.LongBuffer;
 import java.nio.file.Path;
+import java.util.TreeMap;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class Axis3Test {
     @TempDir
     Path directory;
+
+    @Test
+    void generatesTerrainAtWorldCoordinatesWithoutSavingReadsOrNoOpWrites() throws IOException {
+        Vec3 ground = Vec3.of(Integer.MIN_VALUE, -1, Integer.MAX_VALUE);
+        Vec3 air = Vec3.of(Integer.MIN_VALUE, 0, Integer.MAX_VALUE);
+        try (Axis3 axis = Axis3.open(directory, step -> {
+            throw new AssertionError("Unmodified generated terrain must not be written");
+        })) {
+            axis.setCacheCapacity(1);
+            axis.updateRegion(ground, 0);
+            assertTrue(axis.get(ground));
+            assertFalse(axis.get(air));
+            assertTrue(axis.get(ground));
+            assertTrue(axis.get(Vec3.of(-1, -17, -16)));
+            assertTrue(axis.get(Vec3.of(0, Integer.MIN_VALUE, 0)));
+            assertFalse(axis.get(Vec3.of(0, Integer.MAX_VALUE, 0)));
+            axis.set(ground, true);
+            axis.set(air, false);
+            axis.save();
+        }
+    }
+
+    @Test
+    void savedBitmapOverridesTheWholeGeneratedSection() throws IOException {
+        Vec3 solid = Vec3.of(0, -1, 0);
+        Vec3 air = Vec3.of(1, -1, 0);
+        long[] words = new long[Section.WORD_COUNT];
+        int index = Section.localIndex(solid.x(), solid.y(), solid.z());
+        words[index >>> 6] = 1L << (index & 63);
+        var oldRecords = new TreeMap<SectionKey, LongBuffer>();
+        oldRecords.put(SectionKey.ofBlock(solid), LongBuffer.wrap(words));
+        try (FileSectionStore store = FileSectionStore.open(directory, step -> {
+        })) {
+            store.commit(oldRecords);
+        }
+        try (Axis3 axis = Axis3.open(directory)) {
+            axis.updateRegion(solid, 0);
+            assertTrue(axis.get(solid));
+            assertFalse(axis.get(air));
+            assertTrue(axis.get(Vec3.of(16, -1, 0)));
+        }
+    }
+
+    @Test
+    void clearedGeneratedSectionStaysEmptyAfterEvictionAndReopen() throws IOException {
+        Vec3 first = Vec3.of(-16, -16, -16);
+        Vec3 last = Vec3.of(-1, -1, -1);
+        Vec3 neighbor = Vec3.of(0, -1, -1);
+        try (Axis3 axis = Axis3.open(directory)) {
+            axis.setCacheCapacity(1);
+            assertTrue(axis.get(last));
+            for (int z = -16; z < 0; z++) {
+                for (int y = -16; y < 0; y++) {
+                    for (int x = -16; x < 0; x++) {
+                        axis.set(Vec3.of(x, y, z), false);
+                    }
+                }
+            }
+            assertFalse(axis.get(first));
+            assertFalse(axis.get(last));
+            axis.save();
+            assertTrue(axis.get(neighbor));
+            assertFalse(axis.get(last));
+        }
+        try (Axis3 axis = Axis3.open(directory)) {
+            axis.setCacheCapacity(0);
+            assertFalse(axis.get(first));
+            axis.updateRegion(last, Integer.MAX_VALUE);
+            assertFalse(axis.get(last));
+            assertTrue(axis.get(neighbor));
+        }
+    }
 
     @Test
     void sec3MaintainsCountAndDirtyState() {

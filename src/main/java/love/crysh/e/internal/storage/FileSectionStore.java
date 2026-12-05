@@ -774,14 +774,8 @@ public final class FileSectionStore implements AutoCloseable {
                 throw new IOException("Invalid Axis3 section record for " + key);
             }
             long[] words = new long[SECTION_WORDS];
-            long occupied = 0;
             for (int i = 0; i < words.length; i++) {
-                long word = payload.getLong();
-                words[i] = word;
-                occupied |= word;
-            }
-            if (occupied == 0) {
-                throw new IOException("Empty Axis3 section has a persisted record: " + key);
+                words[i] = payload.getLong();
             }
             return words;
         }

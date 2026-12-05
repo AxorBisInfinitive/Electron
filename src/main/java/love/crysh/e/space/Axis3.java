@@ -44,7 +44,7 @@ public final class Axis3 implements AutoCloseable {
     }
 
     /**
-     * Opens an existing store or initializes an empty one at the given directory.
+     * Opens an existing store or initializes a store with no saved terrain overrides.
      */
     public static Axis3 open(Path directory) throws IOException {
         return open(directory, step -> {
@@ -57,34 +57,17 @@ public final class Axis3 implements AutoCloseable {
 
     public boolean get(Vec3 position) throws IOException {
         checkOpen();
-        Entry entry = access(position);
-        return entry != null && entry.section != null && entry.section.getAt(localIndex(position));
+        return access(position).section.getAt(localIndex(position));
     }
 
     public void set(Vec3 position, boolean value) throws IOException {
         checkOpen();
         Entry entry = access(position);
-        if (entry == null || entry.section == null) {
-            if (!value) {
-                return;
-            }
-            if (entry == null) {
-                entry = new Entry(SectionKey.ofBlock(position), null);
-            }
-            entry.section = Section.of();
-        }
         long[] frozenWords = inFlight == null ? null : inFlight.edits.get(entry.key);
         if (!entry.section.setAt(localIndex(position), value, frozenWords)) {
             return;
         }
         removeFromCache(entry);
-        if (entry.section.isEmpty() && !entry.committedPresent
-                && (inFlight == null || !inFlight.edits.containsKey(entry.key))) {
-            pending.remove(entry.key);
-            retireEmpty(entry);
-            trimCache();
-            return;
-        }
         residents.put(entry);
         last = entry;
         queueEdit(entry);
@@ -112,7 +95,7 @@ public final class Axis3 implements AutoCloseable {
                 next.forEachXRange((minX, maxX) -> reader.scan(minX, maxX,
                         key -> next.contains(key) && (previous == null || !previous.contains(key))
                                 && residents.get(key) == null,
-                        (key, words) -> staged.add(new Entry(key, Section.fromStoredWords(words)))));
+                        (key, words) -> staged.add(new Entry(key, Section.fromStoredWords(words), true))));
             }
         }
 
@@ -226,8 +209,8 @@ public final class Axis3 implements AutoCloseable {
     }
 
     private void queueEdit(Entry entry) {
-        Section section = entry.section;
-        pending.put(entry.key, section.isEmpty() ? null : section.wordsForSave());
+        // A cleared section still overrides generated terrain.
+        pending.put(entry.key, entry.section.wordsForSave());
     }
 
     private void startBatch() {
@@ -280,17 +263,13 @@ public final class Axis3 implements AutoCloseable {
 
     private void applyReceipts(SaveBatch batch, int budget) {
         while (budget-- > 0 && batch.receipts.hasNext()) {
-            Map.Entry<SectionKey, long[]> edit = batch.receipts.next();
-            Entry entry = residents.get(edit.getKey());
+            Entry entry = residents.get(batch.receipts.next().getKey());
             if (batch.committed) {
-                entry.committedPresent = edit.getValue() != null;
+                entry.committedPresent = true;
             } else if (!pending.containsKey(entry.key)) {
                 queueEdit(entry);
             }
-            if (entry.section.isEmpty() && !entry.committedPresent) {
-                pending.remove(entry.key);
-                retireEmpty(entry);
-            } else if (!pending.containsKey(entry.key)) {
+            if (!pending.containsKey(entry.key)) {
                 entry.section.markClean();
                 if (!isActive(entry.key)) {
                     deactivate(entry);
@@ -319,18 +298,17 @@ public final class Axis3 implements AutoCloseable {
             }
             return hit;
         }
-        if (region != null && region.contains(sx, sy, sz)) {
-            return null;
-        }
         SectionKey key = new SectionKey(sx, sy, sz);
-        Section section = readSection(key);
-        if (cacheCapacity == 0) {
-            return section == null ? null : new Entry(key, section);
+        // The active region has already loaded any saved overrides.
+        Section stored = isActive(key) ? null : readSection(key);
+        Entry entry = stored != null
+                ? new Entry(key, stored, true)
+                : new Entry(key, Section.generate(key), false);
+        if (cacheCapacity != 0) {
+            putInCache(entry);
+            last = entry;
+            trimCache();
         }
-        Entry entry = new Entry(key, section);
-        putInCache(entry);
-        last = entry;
-        trimCache();
         return entry;
     }
 
@@ -343,36 +321,24 @@ public final class Axis3 implements AutoCloseable {
         if (residents.get(key) == null) {
             Section section = readSection(key);
             if (section != null) {
-                staged.add(new Entry(key, section));
+                staged.add(new Entry(key, section, true));
             }
         }
     }
 
     private void activate(Entry entry) {
-        if (entry != null) {
+        if (entry != null && entry.committedPresent) {
             removeFromCache(entry);
-            if (entry.section == null) {
-                removeResident(entry);
-            }
         }
     }
 
     private void deactivate(Entry entry) {
-        if (entry != null && !entry.section.isDirty()) {
+        if (entry != null && !entry.cached && !entry.section.isDirty()) {
             if (cacheCapacity == 0) {
                 removeResident(entry);
             } else {
                 putInCache(entry);
             }
-        }
-    }
-
-    private void retireEmpty(Entry entry) {
-        entry.section = null;
-        if (cacheCapacity == 0 || isActive(entry.key)) {
-            removeResident(entry);
-        } else {
-            putInCache(entry);
         }
     }
 
@@ -442,14 +408,14 @@ public final class Axis3 implements AutoCloseable {
 
     private static final class Entry {
         final SectionKey key;
-        Section section;
+        final Section section;
         boolean committedPresent;
         boolean cached;
 
-        Entry(SectionKey key, Section section) {
+        Entry(SectionKey key, Section section, boolean committedPresent) {
             this.key = key;
             this.section = section;
-            committedPresent = section != null;
+            this.committedPresent = committedPresent;
         }
     }
 
