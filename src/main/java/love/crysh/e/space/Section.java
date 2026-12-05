@@ -67,7 +67,11 @@ public final class Section {
     }
 
     boolean getAt(int index) {
-        return (data[index >>> 6] & (1L << (index & 63))) != 0;
+        return getAt(data, index);
+    }
+
+    static boolean getAt(long[] words, int index) {
+        return (words[index >>> 6] & (1L << (index & 63))) != 0;
     }
 
     boolean setAt(int index, boolean value) {

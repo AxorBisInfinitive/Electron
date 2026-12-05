@@ -73,9 +73,6 @@ public final class Electron {
                 }
                 try {
                     ElectronTick.tick(axis);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
                 } catch (ClosedByInterruptException e) {
                     if (!Thread.currentThread().isInterrupted()) {
                         throw e;

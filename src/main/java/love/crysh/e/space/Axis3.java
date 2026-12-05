@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.concurrent.Future;
 
 /**
@@ -76,6 +77,41 @@ public final class Axis3 implements AutoCloseable {
     public boolean get(Vec3 position) throws IOException {
         checkOpen();
         return access(position).section.getAt(localIndex(position));
+    }
+
+    /** Finds the first solid block at or below startY without generating whole sections. */
+    public OptionalInt findSolidAtOrBelow(int x, int startY, int z) throws IOException {
+        checkOpen();
+        int sx = x >> 4;
+        int sz = z >> 4;
+        int loadedSectionY = SectionKey.MIN - 1;
+        Entry resident = null;
+        long[] storedWords = null;
+        for (long probeY = startY; probeY >= Integer.MIN_VALUE; probeY--) {
+            int y = (int) probeY;
+            int sy = y >> 4;
+            if (sy != loadedSectionY) {
+                loadedSectionY = sy;
+                resident = residents.get(sx, sy, sz);
+                // Any saved override in the active region is already resident.
+                storedWords = resident == null && (region == null || !region.contains(sx, sy, sz))
+                        ? reader.read(new SectionKey(sx, sy, sz))
+                        : null;
+            }
+            int index = Section.localIndex(x, y, z);
+            boolean solid;
+            if (resident != null) {
+                solid = resident.section.getAt(index);
+            } else if (storedWords != null) {
+                solid = Section.getAt(storedWords, index);
+            } else {
+                solid = blockSystem.fillBlock(x, y, z);
+            }
+            if (solid) {
+                return OptionalInt.of(y);
+            }
+        }
+        return OptionalInt.empty();
     }
 
     public void set(Vec3 position, boolean value) throws IOException {
