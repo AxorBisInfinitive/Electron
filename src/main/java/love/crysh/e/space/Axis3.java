@@ -39,6 +39,7 @@ public final class Axis3 implements AutoCloseable {
     private boolean saveRequested;
     private SectionRegion region;
     private Entry last;
+    private Entry occupied;
     private int cacheCapacity = DEFAULT_CACHE_CAPACITY;
     private boolean closed;
 
@@ -79,6 +80,44 @@ public final class Axis3 implements AutoCloseable {
         return access(position).section.getAt(localIndex(position));
     }
 
+    /** Reads one block without generating or retaining a whole section. */
+    public boolean probe(Vec3 position) throws IOException {
+        checkOpen();
+        int sx = position.x() >> 4;
+        int sy = position.y() >> 4;
+        int sz = position.z() >> 4;
+        Entry resident = residents.get(sx, sy, sz);
+        int index = localIndex(position);
+        if (resident != null) {
+            return resident.section.getAt(index);
+        }
+        long[] words = readUnloadedWords(sx, sy, sz);
+        return words != null ? Section.getAt(words, index)
+                : blockSystem.fillBlock(position.x(), position.y(), position.z());
+    }
+
+    /** Keeps the entity's current section resident and queues its first save if needed. */
+    public void occupySection(Vec3 position) throws IOException {
+        checkOpen();
+        Entry previous = occupied;
+        if (previous != null && previous.key.matches(position.x() >> 4, position.y() >> 4, position.z() >> 4)) {
+            return;
+        }
+        Entry entry = access(position);
+        removeFromCache(entry);
+        residents.put(entry);
+        last = entry;
+        occupied = entry;
+        if (!entry.committedPresent && !entry.section.isDirty()) {
+            entry.section.markDirty();
+            queueEdit(entry);
+        }
+        if (previous != null && !isActive(previous.key)) {
+            deactivate(previous);
+        }
+        trimCache();
+    }
+
     /** Finds the first solid block at or below startY without generating whole sections. */
     public OptionalInt findSolidAtOrBelow(int x, int startY, int z) throws IOException {
         checkOpen();
@@ -93,10 +132,7 @@ public final class Axis3 implements AutoCloseable {
             if (sy != loadedSectionY) {
                 loadedSectionY = sy;
                 resident = residents.get(sx, sy, sz);
-                // Any saved override in the active region is already resident.
-                storedWords = resident == null && (region == null || !region.contains(sx, sy, sz))
-                        ? reader.read(new SectionKey(sx, sy, sz))
-                        : null;
+                storedWords = resident == null ? readUnloadedWords(sx, sy, sz) : null;
             }
             int index = Section.localIndex(x, y, z);
             boolean solid;
@@ -259,6 +295,7 @@ public final class Axis3 implements AutoCloseable {
             residents.clear();
             cache.clear();
             last = null;
+            occupied = null;
         }
     }
 
@@ -371,6 +408,11 @@ public final class Axis3 implements AutoCloseable {
         return words == null ? null : Section.fromStoredWords(words);
     }
 
+    private long[] readUnloadedWords(int sx, int sy, int sz) throws IOException {
+        // Any saved override in the active region is already resident.
+        return region != null && region.contains(sx, sy, sz) ? null : reader.read(new SectionKey(sx, sy, sz));
+    }
+
     private void stagePoint(SectionKey key, List<Entry> staged) throws IOException {
         if (residents.get(key) == null) {
             Section section = readSection(key);
@@ -387,7 +429,7 @@ public final class Axis3 implements AutoCloseable {
     }
 
     private void deactivate(Entry entry) {
-        if (entry != null && !entry.cached && !entry.section.isDirty()) {
+        if (entry != null && entry != occupied && !entry.cached && !entry.section.isDirty()) {
             if (cacheCapacity == 0) {
                 removeResident(entry);
             } else {

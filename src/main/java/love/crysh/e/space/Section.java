@@ -97,6 +97,10 @@ public final class Section {
         dirty = false;
     }
 
+    void markDirty() {
+        dirty = true;
+    }
+
     long[] wordsForSave() {
         return data;
     }

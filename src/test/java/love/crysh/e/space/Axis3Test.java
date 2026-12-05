@@ -106,6 +106,34 @@ final class Axis3Test {
     }
 
     @Test
+    void occupiedSectionIsSavedOnceEvenWhenEmptyAndCachingIsDisabled() throws IOException {
+        Vec3 position = Vec3.of(-1, 1, 16);
+        int[] commits = {0};
+        try (Axis3 axis = Axis3.open(directory, FlatSystem.class, step -> {
+            if (step == FileSectionStore.CommitStep.BEFORE_WRITE) {
+                commits[0]++;
+            }
+        })) {
+            axis.setCacheCapacity(0);
+            axis.occupySection(position);
+            axis.occupySection(Vec3.of(-2, 2, 17));
+            axis.save();
+            axis.updateRegion(position, 0);
+            axis.updateRegion(Vec3.of(32, 1, 16), 0);
+            assertFalse(axis.probe(position));
+            axis.occupySection(position);
+            axis.save();
+            assertEquals(1, commits[0]);
+        }
+        try (Axis3 axis = Axis3.open(directory, CoordinateSystem.class, step -> {
+            throw new AssertionError("A saved section without edits must not be written again");
+        })) {
+            axis.occupySection(position);
+            assertFalse(axis.probe(position));
+        }
+    }
+
+    @Test
     void clearedGeneratedSectionStaysEmptyAfterEvictionAndReopen() throws IOException {
         Vec3 first = Vec3.of(-16, -16, -16);
         Vec3 last = Vec3.of(-1, -1, -1);

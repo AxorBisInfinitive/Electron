@@ -1,6 +1,6 @@
 package love.crysh.e;
 
-import love.crysh.e.model.FlatSystem;
+import love.crysh.e.model.BlockSystem;
 import love.crysh.e.space.Axis3;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -32,7 +32,7 @@ final class ElectronTickTest {
         };
         appender.start();
         logger.addAppender(appender);
-        try (Axis3 axis = Axis3.open(directory, FlatSystem.class)) {
+        try (Axis3 axis = Axis3.open(directory, SolidSystem.class)) {
             ElectronTick.tick(axis, 0);
             ElectronTick.tick(axis, 8_759_999);
             ElectronTick.tick(axis, 8_760_000);
@@ -47,6 +47,16 @@ final class ElectronTickTest {
         } finally {
             logger.removeAppender(appender);
             appender.stop();
+        }
+    }
+
+    public static final class SolidSystem implements BlockSystem {
+        public SolidSystem() {
+        }
+
+        @Override
+        public boolean fillBlock(int x, int y, int z) {
+            return true;
         }
     }
 }
