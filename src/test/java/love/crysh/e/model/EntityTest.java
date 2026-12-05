@@ -84,7 +84,7 @@ final class EntityTest {
             Vec3 before = Entity.getVec3();
             Thread.currentThread().interrupt();
             try {
-                ElectronTick.tick(axis);
+                ElectronTick.tick(axis, 1);
                 assertEquals(before, Entity.getVec3());
                 assertEquals(List.of(before, Vec3.of(before.x(), before.y() - 1, before.z())), RecordingSystem.probes);
                 assertTrue(Thread.currentThread().isInterrupted());

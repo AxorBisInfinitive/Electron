@@ -22,12 +22,12 @@ public final class Electron {
 
     private static final Class<? extends BlockSystem> system = FlatSystem.class;
 
-    private static volatile int tickCount;
+    private static volatile long tickCount;
 
     private Electron() {
     }
 
-    public static int getTickCount() {
+    public static long getTickCount() {
         return tickCount;
     }
 
@@ -75,15 +75,16 @@ public final class Electron {
                 if (shutdown.isRequested() || Thread.currentThread().isInterrupted()) {
                     break;
                 }
+                long nextTickCount = tickCount + 1;
                 try {
-                    tick.run(axis);
+                    tick.run(axis, nextTickCount);
                 } catch (ClosedByInterruptException e) {
                     if (!Thread.currentThread().isInterrupted()) {
                         throw e;
                     }
                     break;
                 }
-                tickCount++;
+                tickCount = nextTickCount;
             }
         } catch (IOException | RuntimeException | Error failure) {
             if (shutdown.isRequested()) {
@@ -102,7 +103,7 @@ public final class Electron {
 
     @FunctionalInterface
     interface Tick {
-        void run(Axis3 axis) throws IOException;
+        void run(Axis3 axis, long tickCount) throws IOException;
     }
 
     static final class Shutdown {

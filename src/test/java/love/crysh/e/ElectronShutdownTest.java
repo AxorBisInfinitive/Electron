@@ -41,7 +41,7 @@ final class ElectronShutdownTest {
                     saveStarted.countDown();
                     await(finishSave);
                 }
-            }), axis -> {
+            }), (axis, tickCount) -> {
                 assertEquals(1, ticks.incrementAndGet());
                 tickStarted.countDown();
                 await(finishTick);
