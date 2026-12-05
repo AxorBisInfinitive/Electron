@@ -1,8 +1,13 @@
 package love.crysh.e;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import love.crysh.e.space.Axis3;
 
 public final class ElectronTick {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ElectronTick.class);
+
     private ElectronTick() {
 
     }
@@ -11,7 +16,7 @@ public final class ElectronTick {
         int tickCount = Electron.getTickCount();
 
         if (tickCount % 50 == 0) {
-            System.out.println("tick: %d pos: %s".formatted(tickCount, Entity.getVec3()));
+            LOGGER.info("tick: {} pos: {}", tickCount, Entity.getVec3());
         }
 
         Thread.sleep(50);
