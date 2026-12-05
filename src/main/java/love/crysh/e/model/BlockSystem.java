@@ -1,4 +1,4 @@
-package love.crysh.e;
+package love.crysh.e.model;
 
 public final class BlockSystem {
     private BlockSystem() {

@@ -1,8 +1,8 @@
 package love.crysh.e.space;
 
-import love.crysh.e.BlockSystem;
 import love.crysh.e.coordinate.SectionKey;
 import love.crysh.e.coordinate.Vec3;
+import love.crysh.e.model.BlockSystem;
 
 import java.util.Arrays;
 import java.util.Objects;

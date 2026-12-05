@@ -1,4 +1,4 @@
-package love.crysh.e;
+package love.crysh.e.model;
 
 import love.crysh.e.coordinate.Vec3;
 import love.crysh.e.space.Axis3;
