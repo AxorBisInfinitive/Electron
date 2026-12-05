@@ -134,6 +134,30 @@ final class Axis3Test {
     }
 
     @Test
+    void probeAndScanSeeLiveChangesInTheOccupiedSectionAndAfterLeaving() throws IOException {
+        Vec3 solid = Vec3.of(0, 15, 0);
+        Vec3 above = Vec3.of(0, 16, 0);
+        try (Axis3 axis = Axis3.open(directory, FlatSystem.class)) {
+            axis.setCacheCapacity(0);
+            axis.occupySection(solid);
+            axis.set(solid, true);
+            assertTrue(axis.probe(solid));
+            assertEquals(15, axis.findSolidAtOrBelow(0, 16, 0).orElseThrow());
+
+            axis.set(solid, false);
+            assertFalse(axis.probe(solid));
+            assertEquals(-1, axis.findSolidAtOrBelow(0, 16, 0).orElseThrow());
+
+            axis.set(solid, true);
+            axis.save();
+            axis.occupySection(above);
+            assertFalse(axis.probe(above));
+            assertTrue(axis.probe(solid));
+            assertEquals(15, axis.findSolidAtOrBelow(0, 16, 0).orElseThrow());
+        }
+    }
+
+    @Test
     void clearedGeneratedSectionStaysEmptyAfterEvictionAndReopen() throws IOException {
         Vec3 first = Vec3.of(-16, -16, -16);
         Vec3 last = Vec3.of(-1, -1, -1);

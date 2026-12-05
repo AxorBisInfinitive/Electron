@@ -86,7 +86,7 @@ public final class Axis3 implements AutoCloseable {
         int sx = position.x() >> 4;
         int sy = position.y() >> 4;
         int sz = position.z() >> 4;
-        Entry resident = residents.get(sx, sy, sz);
+        Entry resident = findResident(sx, sy, sz);
         int index = localIndex(position);
         if (resident != null) {
             return resident.section.getAt(index);
@@ -131,7 +131,7 @@ public final class Axis3 implements AutoCloseable {
             int sy = y >> 4;
             if (sy != loadedSectionY) {
                 loadedSectionY = sy;
-                resident = residents.get(sx, sy, sz);
+                resident = findResident(sx, sy, sz);
                 storedWords = resident == null ? readUnloadedWords(sx, sy, sz) : null;
             }
             int index = Section.localIndex(x, y, z);
@@ -300,8 +300,13 @@ public final class Axis3 implements AutoCloseable {
     }
 
     private void queueEdit(Entry entry) {
+        if (entry.pendingGeneration == batchId) {
+            return;
+        }
+        // Only the first write to this section in the pending batch registers its bitmap.
         // A cleared section still overrides generated terrain.
         pending.put(entry.key, entry.section.wordsForSave());
+        entry.pendingGeneration = batchId;
     }
 
     private void startBatch() {
@@ -408,6 +413,11 @@ public final class Axis3 implements AutoCloseable {
         return words == null ? null : Section.fromStoredWords(words);
     }
 
+    private Entry findResident(int sx, int sy, int sz) {
+        Entry current = occupied;
+        return current != null && current.key.matches(sx, sy, sz) ? current : residents.get(sx, sy, sz);
+    }
+
     private long[] readUnloadedWords(int sx, int sy, int sz) throws IOException {
         // Any saved override in the active region is already resident.
         return region != null && region.contains(sx, sy, sz) ? null : reader.read(new SectionKey(sx, sy, sz));
@@ -505,6 +515,7 @@ public final class Axis3 implements AutoCloseable {
     private static final class Entry {
         final SectionKey key;
         final Section section;
+        long pendingGeneration = -1;
         boolean committedPresent;
         boolean cached;
 
