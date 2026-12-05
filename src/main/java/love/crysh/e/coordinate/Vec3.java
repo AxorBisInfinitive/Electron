@@ -1,4 +1,4 @@
-package love.crysh.e;
+package love.crysh.e.coordinate;
 
 public final class Vec3 {
 

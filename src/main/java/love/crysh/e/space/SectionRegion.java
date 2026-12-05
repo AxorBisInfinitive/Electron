@@ -1,4 +1,6 @@
-package love.crysh.e;
+package love.crysh.e.space;
+
+import love.crysh.e.coordinate.SectionKey;
 
 import java.io.IOException;
 

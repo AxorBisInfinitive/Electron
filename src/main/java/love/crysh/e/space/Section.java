@@ -1,6 +1,8 @@
-package love.crysh.e;
+package love.crysh.e.space;
 
-import java.nio.ByteBuffer;
+import love.crysh.e.coordinate.Vec3;
+
+import java.nio.LongBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -83,17 +85,11 @@ public final class Section {
         dirty = false;
     }
 
-    void writeWords(ByteBuffer buffer) {
-        for (long word : data) {
-            buffer.putLong(word);
-        }
+    LongBuffer wordsForSave() {
+        return LongBuffer.wrap(data).asReadOnlyBuffer();
     }
 
-    static Section readWords(ByteBuffer buffer) {
-        long[] words = new long[WORD_COUNT];
-        for (int i = 0; i < words.length; i++) {
-            words[i] = buffer.getLong();
-        }
+    static Section fromStoredWords(long[] words) {
         return new Section(words);
     }
 

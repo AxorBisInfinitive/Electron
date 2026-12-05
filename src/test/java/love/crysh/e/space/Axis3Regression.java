@@ -1,4 +1,8 @@
-package love.crysh.e;
+package love.crysh.e.space;
+
+import love.crysh.e.coordinate.SectionKey;
+import love.crysh.e.coordinate.Vec3;
+import love.crysh.e.internal.storage.FileSectionStore;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;

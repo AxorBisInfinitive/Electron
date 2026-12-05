@@ -1,6 +1,11 @@
-package love.crysh.e;
+package love.crysh.e.space;
+
+import love.crysh.e.coordinate.SectionKey;
+import love.crysh.e.coordinate.Vec3;
+import love.crysh.e.internal.storage.FileSectionStore;
 
 import java.io.IOException;
+import java.nio.LongBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -101,7 +106,7 @@ public final class Axis3 implements AutoCloseable {
                 next.forEachXRange((minX, maxX) -> store.scan(minX, maxX,
                         key -> next.contains(key) && (previous == null || !previous.contains(key))
                                 && residents.get(key) == null,
-                        (key, section) -> staged.add(new Entry(key, section))));
+                        (key, words) -> staged.add(new Entry(key, Section.fromStoredWords(words)))));
             }
         }
 
@@ -151,9 +156,10 @@ public final class Axis3 implements AutoCloseable {
         if (dirty.isEmpty()) {
             return;
         }
-        NavigableMap<SectionKey, Section> changed = new TreeMap<>();
+        NavigableMap<SectionKey, LongBuffer> changed = new TreeMap<>();
         for (Entry entry : dirty) {
-            changed.put(entry.key, entry.section);
+            Section section = entry.section;
+            changed.put(entry.key, section.isEmpty() ? null : section.wordsForSave());
         }
         store.commit(changed);
         finishCommit();
@@ -188,7 +194,7 @@ public final class Axis3 implements AutoCloseable {
             return null;
         }
         SectionKey key = new SectionKey(sx, sy, sz);
-        Section section = store.read(key);
+        Section section = readSection(key);
         if (cacheCapacity == 0) {
             return section == null ? null : new Entry(key, section);
         }
@@ -199,9 +205,14 @@ public final class Axis3 implements AutoCloseable {
         return entry;
     }
 
+    private Section readSection(SectionKey key) throws IOException {
+        long[] words = store.read(key);
+        return words == null ? null : Section.fromStoredWords(words);
+    }
+
     private void stagePoint(SectionKey key, List<Entry> staged) throws IOException {
         if (residents.get(key) == null) {
-            Section section = store.read(key);
+            Section section = readSection(key);
             if (section != null) {
                 staged.add(new Entry(key, section));
             }

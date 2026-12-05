@@ -1,9 +1,12 @@
-package love.crysh.e;
+package love.crysh.e.internal.storage;
+
+import love.crysh.e.coordinate.SectionKey;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.LongBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -25,14 +28,15 @@ import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.zip.CRC32C;
 
-final class FileSectionStore implements AutoCloseable {
+public final class FileSectionStore implements AutoCloseable {
     private static final int CURRENT_MAGIC = 0x31584941;
     private static final int PAGE_MAGIC = 0x31475053;
     private static final int SECTION_MAGIC = 0x31434553;
     private static final int MAX_PAGE_ENTRIES = 96;
     private static final int MAX_PAYLOAD = 4096;
     private static final int CURRENT_BYTES = 64;
-    private static final int SECTION_BYTES = 12 + Section.WORD_COUNT * Long.BYTES;
+    private static final int SECTION_WORDS = 64;
+    private static final int SECTION_BYTES = 12 + SECTION_WORDS * Long.BYTES;
     private static final int SLOT_BYTES = 12 + 24;
     private static final int MAX_OPEN_SEGMENTS = 16;
     private static final int MAX_CACHED_PAGES = 256;
@@ -70,7 +74,7 @@ final class FileSectionStore implements AutoCloseable {
         this.hook = hook;
     }
 
-    static FileSectionStore open(Path directory, CommitHook hook) throws IOException {
+    public static FileSectionStore open(Path directory, CommitHook hook) throws IOException {
         Path normalized = directory.toAbsolutePath().normalize();
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
         if (windows) {
@@ -175,15 +179,15 @@ final class FileSectionStore implements AutoCloseable {
         }
     }
 
-    boolean isEmpty() {
+    public boolean isEmpty() {
         return current.root == null;
     }
 
-    boolean needsRecovery() {
+    public boolean needsRecovery() {
         return pending != null;
     }
 
-    Section read(SectionKey key) throws IOException {
+    public long[] read(SectionKey key) throws IOException {
         Location location = current.root;
         while (location != null) {
             Page page = readPage(location);
@@ -200,7 +204,7 @@ final class FileSectionStore implements AutoCloseable {
         return null;
     }
 
-    void scan(int minX, int maxX, Predicate<SectionKey> needed, SectionVisitor visitor) throws IOException {
+    public void scan(int minX, int maxX, Predicate<SectionKey> needed, SectionVisitor visitor) throws IOException {
         if (current.root == null) {
             return;
         }
@@ -228,7 +232,8 @@ final class FileSectionStore implements AutoCloseable {
         }
     }
 
-    void commit(NavigableMap<SectionKey, Section> changed) throws IOException {
+    /** Each read-only bitmap view supplies a PUT. A null value supplies a DELETE. */
+    public void commit(NavigableMap<SectionKey, LongBuffer> changed) throws IOException {
         if (pending != null) {
             throw new IllegalStateException("Unresolved Axis3 commit");
         }
@@ -265,7 +270,7 @@ final class FileSectionStore implements AutoCloseable {
         }
     }
 
-    private Manifest writeCandidate(UUID id, NavigableMap<SectionKey, Section> changed) throws IOException {
+    private Manifest writeCandidate(UUID id, NavigableMap<SectionKey, LongBuffer> changed) throws IOException {
         try (FileChannel channel = FileChannel.open(segmentPath(id), StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE)) {
             Location root = writeChanges(changed, id, channel);
@@ -274,15 +279,21 @@ final class FileSectionStore implements AutoCloseable {
         }
     }
 
-    private Location writeChanges(NavigableMap<SectionKey, Section> changed, UUID segment, FileChannel channel)
+    private Location writeChanges(NavigableMap<SectionKey, LongBuffer> changed, UUID segment, FileChannel channel)
             throws IOException {
         List<Slot> edits = new ArrayList<>(changed.size());
-        for (Map.Entry<SectionKey, Section> edit : changed.entrySet()) {
+        for (Map.Entry<SectionKey, LongBuffer> edit : changed.entrySet()) {
             Location record = null;
-            if (!edit.getValue().isEmpty()) {
+            LongBuffer words = edit.getValue();
+            if (words != null) {
+                if (words.remaining() != SECTION_WORDS) {
+                    throw new IOException("Invalid Axis3 bitmap size for " + edit.getKey());
+                }
                 ByteBuffer payload = buffer(SECTION_BYTES);
                 putKey(payload, edit.getKey());
-                edit.getValue().writeWords(payload);
+                for (int i = words.position(); i < words.limit(); i++) {
+                    payload.putLong(words.get(i));
+                }
                 record = append(segment, channel, SECTION_MAGIC, payload);
             }
             edits.add(new Slot(edit.getKey(), record));
@@ -294,7 +305,7 @@ final class FileSectionStore implements AutoCloseable {
         return rewritten.isEmpty() ? null : rewritten.getFirst().location;
     }
 
-    private void commitJournal(NavigableMap<SectionKey, Section> changed) throws IOException {
+    private void commitJournal(NavigableMap<SectionKey, LongBuffer> changed) throws IOException {
         if (journalState.sequence == Long.MAX_VALUE || journalState.end > Long.MAX_VALUE - JOURNAL_BLOCK) {
             throw new IOException("Axis3 CURRENT journal is full");
         }
@@ -334,7 +345,7 @@ final class FileSectionStore implements AutoCloseable {
         pending = null;
     }
 
-    boolean recover() throws IOException {
+    public boolean recover() throws IOException {
         if (pending == null) {
             return false;
         }
@@ -526,16 +537,22 @@ final class FileSectionStore implements AutoCloseable {
         return page;
     }
 
-    private Section readSection(SectionKey key, Location location) throws IOException {
+    private long[] readSection(SectionKey key, Location location) throws IOException {
         ByteBuffer payload = readRecord(location, SECTION_MAGIC);
         if (payload.remaining() != SECTION_BYTES || !readKey(payload).equals(key)) {
             throw new IOException("Invalid Axis3 section record for " + key);
         }
-        Section section = Section.readWords(payload);
-        if (section.isEmpty()) {
+        long[] words = new long[SECTION_WORDS];
+        long occupied = 0;
+        for (int i = 0; i < words.length; i++) {
+            long word = payload.getLong();
+            words[i] = word;
+            occupied |= word;
+        }
+        if (occupied == 0) {
             throw new IOException("Empty Axis3 section has a persisted record: " + key);
         }
-        return section;
+        return words;
     }
 
     private ByteBuffer readRecord(Location location, int magic) throws IOException {
@@ -778,17 +795,17 @@ final class FileSectionStore implements AutoCloseable {
     private record Page(boolean leaf, List<Slot> slots) {
     }
 
-    enum CommitStep {
+    public enum CommitStep {
         BEFORE_PUBLISH, AFTER_PUBLISH
     }
 
     @FunctionalInterface
-    interface CommitHook {
+    public interface CommitHook {
         void at(CommitStep step) throws IOException;
     }
 
     @FunctionalInterface
-    interface SectionVisitor {
-        void visit(SectionKey key, Section section) throws IOException;
+    public interface SectionVisitor {
+        void visit(SectionKey key, long[] words) throws IOException;
     }
 }
