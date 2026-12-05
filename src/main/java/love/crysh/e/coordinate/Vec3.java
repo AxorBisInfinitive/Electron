@@ -50,4 +50,8 @@ public final class Vec3 {
     public String toString() {
         return "Vec3[x=" + x + ", y=" + y + ", z=" + z + "]";
     }
+
+    public static Vec3 add(Vec3 a, Vec3 b) {
+        return new Vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+    }
 }
