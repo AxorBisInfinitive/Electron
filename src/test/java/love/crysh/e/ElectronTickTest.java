@@ -21,7 +21,7 @@ final class ElectronTickTest {
     Path directory;
 
     @Test
-    void logsOnlyAtTheEndOfEachYear() throws Exception {
+    void logsTpsOnlyAtTheEndOfEachYear() throws Exception {
         var messages = new ArrayList<String>();
         var logger = (Logger) LogManager.getLogger(ElectronTick.class);
         var appender = new AbstractAppender("year-log-test", null, null, true, Property.EMPTY_ARRAY) {
@@ -33,21 +33,26 @@ final class ElectronTickTest {
         appender.start();
         logger.addAppender(appender);
         try (Axis3 axis = Axis3.open(directory, SolidSystem.class)) {
-            ElectronTick.tick(axis, 0);
-            ElectronTick.tick(axis, 8_759_999);
-            ElectronTick.tick(axis, 8_760_000);
-            ElectronTick.tick(axis, 8_760_001);
-            ElectronTick.tick(axis, 17_520_000);
-            ElectronTick.tick(axis, 2_154_960_000L);
+            ElectronTick.startTiming(0, 0);
+            ElectronTick.tick(axis, 0, ElectronTickTest::unexpectedClockRead);
+            ElectronTick.tick(axis, 8_759_999, ElectronTickTest::unexpectedClockRead);
+            ElectronTick.tick(axis, 8_760_000, () -> 500_000_000);
+            ElectronTick.tick(axis, 8_760_001, ElectronTickTest::unexpectedClockRead);
+            ElectronTick.tick(axis, 17_520_000, () -> 2_500_000_000L);
+            ElectronTick.tick(axis, 2_154_960_000L, () -> 246_500_000_000L);
 
             assertEquals(List.of(
-                    "tickCount=8760000, days=365, years=1",
-                    "tickCount=17520000, days=730, years=2",
-                    "tickCount=2154960000, days=89790, years=246"), messages);
+                    "tickCount=8760000, days=365, years=1, tps=17520000",
+                    "tickCount=17520000, days=730, years=2, tps=4380000",
+                    "tickCount=2154960000, days=89790, years=246, tps=8760000"), messages);
         } finally {
             logger.removeAppender(appender);
             appender.stop();
         }
+    }
+
+    private static long unexpectedClockRead() {
+        throw new AssertionError("The clock should not be read on an ordinary tick");
     }
 
     public static final class SolidSystem implements BlockSystem {

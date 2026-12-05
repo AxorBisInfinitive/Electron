@@ -19,6 +19,7 @@ public final class Electron {
     private static final Logger LOGGER = LoggerFactory.getLogger(Electron.class);
     private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
     private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final String MAX_TICKS_PROPERTY = "electron.maxTicks";
 
     private static final Class<? extends BlockSystem> system = FlatSystem.class;
 
@@ -44,11 +45,16 @@ public final class Electron {
             return;
         }
 
+        long maxTicks = maxTicksFromProperty();
         Shutdown shutdown = new Shutdown();
         Thread shutdownHook = new Thread(shutdown::requestAndWait, "electron-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
         try {
-            run(() -> Axis3.open(directory, system), ElectronTick::tick, shutdown);
+            run(() -> {
+                Axis3 axis = Axis3.open(directory, system);
+                ElectronTick.startTiming(tickCount, System.nanoTime());
+                return axis;
+            }, ElectronTick::tick, shutdown, maxTicks);
         } finally {
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
@@ -58,10 +64,30 @@ public final class Electron {
         }
     }
 
+    private static long maxTicksFromProperty() {
+        String value = System.getProperty(MAX_TICKS_PROPERTY);
+        if (value == null) {
+            return Long.MAX_VALUE;
+        }
+        try {
+            long maxTicks = Long.parseLong(value);
+            if (maxTicks >= 0) {
+                return maxTicks;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        throw new IllegalArgumentException(MAX_TICKS_PROPERTY + " must be an integer from 0 to " + Long.MAX_VALUE);
+    }
+
     static void run(AxisOpener opener, Tick tick, Shutdown shutdown) throws IOException {
+        run(opener, tick, shutdown, Long.MAX_VALUE);
+    }
+
+    static void run(AxisOpener opener, Tick tick, Shutdown shutdown, long maxTicks) throws IOException {
         try (Axis3 axis = opener.open()) {
             long lastRequest = System.nanoTime();
-            while (!shutdown.isRequested() && !Thread.currentThread().isInterrupted()) {
+            long completedTicks = tickCount;
+            while (completedTicks < maxTicks && !shutdown.isRequested() && !Thread.currentThread().isInterrupted()) {
                 long now = System.nanoTime();
                 if (now - lastRequest >= SAVE_INTERVAL_NANOS) {
                     axis.requestSave();
@@ -75,7 +101,7 @@ public final class Electron {
                 if (shutdown.isRequested() || Thread.currentThread().isInterrupted()) {
                     break;
                 }
-                long nextTickCount = tickCount + 1;
+                long nextTickCount = completedTicks + 1;
                 try {
                     tick.run(axis, nextTickCount);
                 } catch (ClosedByInterruptException e) {
@@ -84,6 +110,7 @@ public final class Electron {
                     }
                     break;
                 }
+                completedTicks = nextTickCount;
                 tickCount = nextTickCount;
             }
         } catch (IOException | RuntimeException | Error failure) {
