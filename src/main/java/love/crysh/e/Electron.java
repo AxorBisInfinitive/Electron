@@ -67,7 +67,7 @@ public final class Electron {
                 Axis3 axis = SaveDirectory.open(directory, requireNew, system);
                 ElectronTick.startTiming(tickCount, System.nanoTime());
                 return axis;
-            }, ElectronTick::tick, shutdown, maxTicks);
+            }, (axis, count) -> ElectronTick.tick(axis, count, maxTicks), shutdown, maxTicks);
         } finally {
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
