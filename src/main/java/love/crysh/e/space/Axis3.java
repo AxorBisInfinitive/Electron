@@ -77,33 +77,41 @@ public final class Axis3 implements AutoCloseable {
 
     public boolean get(Vec3 position) throws IOException {
         checkOpen();
-        return access(position).section.getAt(localIndex(position));
+        return access(position.x(), position.y(), position.z()).section.getAt(localIndex(position));
     }
 
     /** Reads one block without generating or retaining a whole section. */
     public boolean probe(Vec3 position) throws IOException {
+        return probe(position.x(), position.y(), position.z());
+    }
+
+    public boolean probe(int x, int y, int z) throws IOException {
         checkOpen();
-        int sx = position.x() >> 4;
-        int sy = position.y() >> 4;
-        int sz = position.z() >> 4;
+        int sx = x >> 4;
+        int sy = y >> 4;
+        int sz = z >> 4;
         Entry resident = findResident(sx, sy, sz);
-        int index = localIndex(position);
+        int index = Section.localIndex(x, y, z);
         if (resident != null) {
             return resident.section.getAt(index);
         }
         long[] words = readUnloadedWords(sx, sy, sz);
         return words != null ? Section.getAt(words, index)
-                : blockSystem.fillBlock(position.x(), position.y(), position.z());
+                : blockSystem.fillBlock(x, y, z);
     }
 
     /** Keeps the entity's current section resident and queues its first save if needed. */
     public void occupySection(Vec3 position) throws IOException {
+        occupySection(position.x(), position.y(), position.z());
+    }
+
+    public void occupySection(int x, int y, int z) throws IOException {
         checkOpen();
         Entry previous = occupied;
-        if (previous != null && previous.key.matches(position.x() >> 4, position.y() >> 4, position.z() >> 4)) {
+        if (previous != null && previous.key.matches(x >> 4, y >> 4, z >> 4)) {
             return;
         }
-        Entry entry = access(position);
+        Entry entry = access(x, y, z);
         removeFromCache(entry);
         residents.put(entry);
         last = entry;
@@ -151,10 +159,14 @@ public final class Axis3 implements AutoCloseable {
     }
 
     public void set(Vec3 position, boolean value) throws IOException {
+        set(position.x(), position.y(), position.z(), value);
+    }
+
+    public void set(int x, int y, int z, boolean value) throws IOException {
         checkOpen();
-        Entry entry = access(position);
+        Entry entry = access(x, y, z);
         long[] frozenWords = inFlight == null ? null : inFlight.edits.get(entry.key);
-        if (!entry.section.setAt(localIndex(position), value, frozenWords)) {
+        if (!entry.section.setAt(Section.localIndex(x, y, z), value, frozenWords)) {
             return;
         }
         removeFromCache(entry);
@@ -379,10 +391,10 @@ public final class Axis3 implements AutoCloseable {
         trimCache();
     }
 
-    private Entry access(Vec3 position) throws IOException {
-        int sx = position.x() >> 4;
-        int sy = position.y() >> 4;
-        int sz = position.z() >> 4;
+    private Entry access(int x, int y, int z) throws IOException {
+        int sx = x >> 4;
+        int sy = y >> 4;
+        int sz = z >> 4;
         Entry hit = last;
         if (hit == null || !hit.key.matches(sx, sy, sz)) {
             hit = residents.get(sx, sy, sz);

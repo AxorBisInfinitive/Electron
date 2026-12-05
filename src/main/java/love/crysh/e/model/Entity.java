@@ -41,32 +41,32 @@ public final class Entity {
     }
 
     public static void fall(Axis3 axis) throws IOException {
-        axis.occupySection(getVec3());
+        axis.occupySection(x, y, z);
         land(axis, x, y, z);
     }
 
     /** Applies one terrain rule, then attempts one horizontal step. */
     public static void move(Axis3 axis) throws IOException {
-        Vec3 position = getVec3();
-        axis.occupySection(position);
-        if (y == Integer.MIN_VALUE || axis.probe(position)) {
+        axis.occupySection(x, y, z);
+        if (y == Integer.MIN_VALUE || axis.probe(x, y, z)) {
             return;
         }
 
-        Vec3 front = ahead();
-        if (front == null) {
+        long frontX = (long) x + dir.vec().x();
+        long frontZ = (long) z + dir.vec().z();
+        if (!inBounds(frontX, frontZ)) {
             return;
         }
-        Rule rule = Rule.getRule(classify(axis, front));
+        Rule rule = Rule.getRule(classify(axis, (int) frontX, y, (int) frontZ));
         switch (rule.op()) {
             case DIG -> {
-                axis.set(Vec3.of(x, y - 1, z), false);
+                axis.set(x, y - 1, z, false);
                 land(axis, x, y, z);
             }
             case ADD -> {
-                if (canRise(axis, position)) {
-                    axis.set(position, true);
-                    occupy(axis, Vec3.of(x, y + 1, z));
+                if (canRise(axis, x, y, z)) {
+                    axis.set(x, y, z, true);
+                    occupy(axis, x, y + 1, z);
                 }
             }
         }
@@ -80,51 +80,51 @@ public final class Entity {
         }
 
         // The rule was chosen before the edit; collision uses the new height and direction.
-        front = ahead();
-        if (front == null) {
+        frontX = (long) x + dir.vec().x();
+        frontZ = (long) z + dir.vec().z();
+        if (!inBounds(frontX, frontZ)) {
             return;
         }
-        if (!axis.probe(front)) {
-            land(axis, front.x(), y, front.z());
-        } else if (canRise(axis, getVec3()) && canRise(axis, front)) {
-            occupy(axis, Vec3.of(front.x(), y + 1, front.z()));
+        int fx = (int) frontX;
+        int fz = (int) frontZ;
+        if (!axis.probe(fx, y, fz)) {
+            land(axis, fx, y, fz);
+        } else if (canRise(axis, x, y, z) && canRise(axis, fx, y, fz)) {
+            occupy(axis, fx, y + 1, fz);
         }
     }
 
-    private static Rule.Ahead classify(Axis3 axis, Vec3 front) throws IOException {
-        if (axis.probe(front)) {
-            return canRise(axis, front) ? Rule.Ahead.HIGHER : Rule.Ahead.WALL;
+    private static Rule.Ahead classify(Axis3 axis, int x, int y, int z) throws IOException {
+        if (axis.probe(x, y, z)) {
+            return canRise(axis, x, y, z) ? Rule.Ahead.HIGHER : Rule.Ahead.WALL;
         }
-        if (axis.probe(Vec3.of(front.x(), y - 1, front.z()))) {
+        if (axis.probe(x, y - 1, z)) {
             return Rule.Ahead.FLAT;
         }
-        if (y > Integer.MIN_VALUE + 1 && axis.probe(Vec3.of(front.x(), y - 2, front.z()))) {
+        if (y > Integer.MIN_VALUE + 1 && axis.probe(x, y - 2, z)) {
             return Rule.Ahead.LOWER;
         }
         return Rule.Ahead.DROP;
     }
 
-    private static boolean canRise(Axis3 axis, Vec3 from) throws IOException {
-        return from.y() < Integer.MAX_VALUE && !axis.probe(Vec3.of(from.x(), from.y() + 1, from.z()));
+    private static boolean canRise(Axis3 axis, int x, int y, int z) throws IOException {
+        return y < Integer.MAX_VALUE && !axis.probe(x, y + 1, z);
     }
 
-    private static Vec3 ahead() {
-        long nextX = (long) x + dir.vec().x();
-        long nextZ = (long) z + dir.vec().z();
-        return nextX < Integer.MIN_VALUE || nextX > Integer.MAX_VALUE
-                || nextZ < Integer.MIN_VALUE || nextZ > Integer.MAX_VALUE
-                ? null : Vec3.of((int) nextX, y, (int) nextZ);
+    private static boolean inBounds(long x, long z) {
+        return x >= Integer.MIN_VALUE && x <= Integer.MAX_VALUE
+                && z >= Integer.MIN_VALUE && z <= Integer.MAX_VALUE;
     }
 
     private static void land(Axis3 axis, int x, int startY, int z) throws IOException {
-        occupy(axis, Vec3.of(x, findLandingY(axis, x, startY, z), z));
+        occupy(axis, x, findLandingY(axis, x, startY, z), z);
     }
 
-    private static void occupy(Axis3 axis, Vec3 position) throws IOException {
-        axis.occupySection(position);
-        x = position.x();
-        y = position.y();
-        z = position.z();
+    private static void occupy(Axis3 axis, int x, int y, int z) throws IOException {
+        axis.occupySection(x, y, z);
+        Entity.x = x;
+        Entity.y = y;
+        Entity.z = z;
     }
 
     static int findLandingY(Axis3 axis, int x, int startY, int z) throws IOException {
