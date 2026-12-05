@@ -16,11 +16,6 @@ public final class ElectronTick {
 
     public static void tick(Axis3 axis) throws InterruptedException, ClosedByInterruptException {
         int tickCount = Electron.getTickCount();
-
-        if (tickCount % 50 == 0) {
-            LOGGER.info("tick: {} pos: {}", tickCount, Entity.getVec3());
-        }
-
-        Thread.sleep(50);
+        Entity.tick(axis);
     }
 }
