@@ -3,19 +3,17 @@ package love.crysh.e.space;
 import love.crysh.e.coordinate.SectionKey;
 import love.crysh.e.coordinate.Vec3;
 import love.crysh.e.internal.storage.FileSectionStore;
+import love.crysh.e.internal.storage.FileSectionStore.ReadSession;
 
 import java.io.IOException;
-import java.nio.LongBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.NavigableMap;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
+import java.util.concurrent.Future;
 
 /**
  * A sparse, persistent boolean space. The simulation serializes calls to each
@@ -25,18 +23,24 @@ public final class Axis3 implements AutoCloseable {
     public static final int DEFAULT_CACHE_CAPACITY = 4096;
     private static final int ENUMERATE_RADIUS = 15;
     private static final int ENUMERATE_CAP_RADIUS = 64;
+    private static final int ACKNOWLEDGEMENTS_PER_TICK = 512;
 
-    private final FileSectionStore store;
+    private final SaveIo io;
+    private final ReadSession reader;
     private final SectionMap residents = new SectionMap();
     private final LinkedHashMap<SectionKey, Entry> cache = new LinkedHashMap<>(16, 0.75f, true);
-    private final Set<Entry> dirty = new LinkedHashSet<>();
+    private Map<SectionKey, long[]> pending = new LinkedHashMap<>();
+    private SaveBatch inFlight;
+    private long batchId;
+    private boolean saveRequested;
     private SectionRegion region;
     private Entry last;
     private int cacheCapacity = DEFAULT_CACHE_CAPACITY;
     private boolean closed;
 
-    private Axis3(FileSectionStore store) {
-        this.store = store;
+    private Axis3(SaveIo io) {
+        this.io = io;
+        this.reader = io.reader();
     }
 
     /**
@@ -48,7 +52,7 @@ public final class Axis3 implements AutoCloseable {
     }
 
     static Axis3 open(Path directory, FileSectionStore.CommitHook hook) throws IOException {
-        return new Axis3(FileSectionStore.open(Objects.requireNonNull(directory), hook));
+        return new Axis3(SaveIo.open(Objects.requireNonNull(directory), hook));
     }
 
     public boolean get(Vec3 position) throws IOException {
@@ -58,7 +62,7 @@ public final class Axis3 implements AutoCloseable {
     }
 
     public void set(Vec3 position, boolean value) throws IOException {
-        checkWritable();
+        checkOpen();
         Entry entry = access(position);
         if (entry == null || entry.section == null) {
             if (!value) {
@@ -69,23 +73,25 @@ public final class Axis3 implements AutoCloseable {
             }
             entry.section = Section.of();
         }
-        if (!entry.section.setAt(localIndex(position), value)) {
+        long[] frozenWords = inFlight == null ? null : inFlight.edits.get(entry.key);
+        if (!entry.section.setAt(localIndex(position), value, frozenWords)) {
             return;
         }
         removeFromCache(entry);
-        if (entry.section.isEmpty() && !entry.committedPresent) {
-            dirty.remove(entry);
+        if (entry.section.isEmpty() && !entry.committedPresent
+                && (inFlight == null || !inFlight.edits.containsKey(entry.key))) {
+            pending.remove(entry.key);
             retireEmpty(entry);
             trimCache();
             return;
         }
         residents.put(entry);
         last = entry;
-        dirty.add(entry);
+        queueEdit(entry);
     }
 
     public void updateRegion(Vec3 target, int radiusInSections) throws IOException {
-        checkWritable();
+        checkOpen();
         SectionRegion next = new SectionRegion(SectionKey.ofBlock(target), radiusInSections);
         if (next.equals(region)) {
             return;
@@ -93,7 +99,7 @@ public final class Axis3 implements AutoCloseable {
         SectionRegion previous = region;
         SectionRegion.Shift shift = radiusInSections <= ENUMERATE_CAP_RADIUS ? next.unitShiftFrom(previous) : null;
         List<Entry> staged = new ArrayList<>();
-        if (!store.isEmpty()) {
+        if (!reader.isEmpty()) {
             if (shift != null) {
                 next.forEachCap(shift, key -> stagePoint(key, staged));
             } else if (radiusInSections <= ENUMERATE_RADIUS) {
@@ -103,7 +109,7 @@ public final class Axis3 implements AutoCloseable {
                     }
                 });
             } else {
-                next.forEachXRange((minX, maxX) -> store.scan(minX, maxX,
+                next.forEachXRange((minX, maxX) -> reader.scan(minX, maxX,
                         key -> next.contains(key) && (previous == null || !previous.contains(key))
                                 && residents.get(key) == null,
                         (key, words) -> staged.add(new Entry(key, Section.fromStoredWords(words)))));
@@ -147,32 +153,155 @@ public final class Axis3 implements AutoCloseable {
         trimCache();
     }
 
-    /** Durably commits the whole batch of pending changes. */
-    public void save() throws IOException {
+    /** Requests one background checkpoint at the next available simulation boundary. */
+    public void requestSave() {
         checkOpen();
-        if (store.needsRecovery() && store.recover()) {
-            finishCommit();
-        }
-        if (dirty.isEmpty()) {
-            return;
-        }
-        NavigableMap<SectionKey, LongBuffer> changed = new TreeMap<>();
-        for (Entry entry : dirty) {
-            Section section = entry.section;
-            changed.put(entry.key, section.isEmpty() ? null : section.wordsForSave());
-        }
-        store.commit(changed);
-        finishCommit();
+        saveRequested = true;
     }
 
-    /** Saves the outstanding changes before closing the store. */
+    /** Processes a bounded part of a receipt and starts any requested save without waiting for I/O. */
+    public void serviceSaves() throws IOException {
+        checkOpen();
+        IOException failure = finishBatch(false, ACKNOWLEDGEMENTS_PER_TICK);
+        if (failure != null) {
+            throw failure;
+        }
+        if (saveRequested) {
+            if (inFlight == null) {
+                saveRequested = false;
+                if (!pending.isEmpty()) {
+                    startBatch();
+                }
+            } else if (inFlight.awaitingRecovery()) {
+                saveRequested = false;
+                startRecovery(true);
+            }
+        }
+    }
+
+    /** Durably commits the state at this simulation boundary, including any already queued changes. */
+    public void save() throws IOException {
+        checkOpen();
+        if (inFlight != null) {
+            boolean triedRecovery = inFlight.recovering;
+            if (inFlight.awaitingRecovery()) {
+                startRecovery(false);
+                triedRecovery = true;
+            }
+            finishBatch(true, Integer.MAX_VALUE);
+            if (inFlight != null && inFlight.awaitingRecovery() && !triedRecovery) {
+                startRecovery(false);
+                finishBatch(true, Integer.MAX_VALUE);
+            }
+            if (inFlight != null && inFlight.awaitingRecovery()) {
+                throw inFlight.recoveryFailure;
+            }
+        }
+        if (!pending.isEmpty()) {
+            startBatch();
+            IOException failure = finishBatch(true, Integer.MAX_VALUE);
+            if (failure != null) {
+                throw failure;
+            }
+        }
+        saveRequested = false;
+    }
+
+    /** Attempts a final save and releases the storage sessions even when the save fails. */
     @Override
     public void close() throws IOException {
-        if (!closed) {
-            save();
-            closed = true;
-            store.close();
+        if (closed) {
+            return;
         }
+        try (io; reader) {
+            save();
+        } finally {
+            closed = true;
+            pending.clear();
+            inFlight = null;
+            residents.clear();
+            cache.clear();
+            last = null;
+        }
+    }
+
+    private void queueEdit(Entry entry) {
+        Section section = entry.section;
+        pending.put(entry.key, section.isEmpty() ? null : section.wordsForSave());
+    }
+
+    private void startBatch() {
+        SaveBatch batch = new SaveBatch(++batchId, pending);
+        inFlight = batch;
+        pending = new LinkedHashMap<>();
+        batch.task = io.commit(batch.id, batch.edits);
+    }
+
+    private void startRecovery(boolean checkpointAfterRecovery) {
+        inFlight.recovering = true;
+        inFlight.checkpointAfterRecovery = checkpointAfterRecovery;
+        inFlight.task = io.recover(inFlight.id);
+    }
+
+    private IOException finishBatch(boolean wait, int budget) throws IOException {
+        SaveBatch batch = inFlight;
+        if (batch == null) {
+            return null;
+        }
+        IOException failure = null;
+        if (batch.task != null) {
+            if (!wait && !batch.task.isDone()) {
+                return null;
+            }
+            SaveIo.Result outcome = SaveIo.await(batch.task);
+            if (outcome.id() != batch.id) {
+                throw new IllegalStateException("Mismatched Axis3 save receipt");
+            }
+            batch.task = null;
+            failure = outcome.failure();
+            if (outcome.needsRecovery()) {
+                batch.recoveryFailure = failure;
+                return failure;
+            }
+            batch.recoveryFailure = null;
+            saveRequested |= batch.checkpointAfterRecovery;
+            batch.committed = outcome.root() != null;
+            if (batch.committed) {
+                reader.moveTo(outcome.root());
+            }
+            // A terminal result hands the frozen map back to the simulation.
+            batch.receipts = batch.edits.entrySet().iterator();
+        }
+        if (batch.receipts != null) {
+            applyReceipts(batch, budget);
+        }
+        return failure;
+    }
+
+    private void applyReceipts(SaveBatch batch, int budget) {
+        while (budget-- > 0 && batch.receipts.hasNext()) {
+            Map.Entry<SectionKey, long[]> edit = batch.receipts.next();
+            Entry entry = residents.get(edit.getKey());
+            if (batch.committed) {
+                entry.committedPresent = edit.getValue() != null;
+            } else if (!pending.containsKey(entry.key)) {
+                queueEdit(entry);
+            }
+            if (entry.section.isEmpty() && !entry.committedPresent) {
+                pending.remove(entry.key);
+                retireEmpty(entry);
+            } else if (!pending.containsKey(entry.key)) {
+                entry.section.markClean();
+                if (!isActive(entry.key)) {
+                    deactivate(entry);
+                }
+            }
+            batch.receipts.remove();
+        }
+        if (!batch.receipts.hasNext()) {
+            inFlight = null;
+        }
+        trimCache();
     }
 
     private Entry access(Vec3 position) throws IOException {
@@ -206,7 +335,7 @@ public final class Axis3 implements AutoCloseable {
     }
 
     private Section readSection(SectionKey key) throws IOException {
-        long[] words = store.read(key);
+        long[] words = reader.read(key);
         return words == null ? null : Section.fromStoredWords(words);
     }
 
@@ -245,22 +374,6 @@ public final class Axis3 implements AutoCloseable {
         } else {
             putInCache(entry);
         }
-    }
-
-    private void finishCommit() {
-        for (Entry entry : dirty) {
-            entry.section.markClean();
-            entry.committedPresent = !entry.section.isEmpty();
-            if (entry.committedPresent) {
-                if (!isActive(entry.key)) {
-                    deactivate(entry);
-                }
-            } else {
-                retireEmpty(entry);
-            }
-        }
-        dirty.clear();
-        trimCache();
     }
 
     private boolean isActive(SectionKey key) {
@@ -307,10 +420,23 @@ public final class Axis3 implements AutoCloseable {
         }
     }
 
-    private void checkWritable() throws IOException {
-        checkOpen();
-        if (store.needsRecovery()) {
-            throw new IOException("Axis3 commit outcome is unresolved; retry save before modifying the store");
+    private static final class SaveBatch {
+        final long id;
+        final Map<SectionKey, long[]> edits;
+        Future<SaveIo.Result> task;
+        Iterator<Map.Entry<SectionKey, long[]>> receipts;
+        IOException recoveryFailure;
+        boolean recovering;
+        boolean checkpointAfterRecovery;
+        boolean committed;
+
+        SaveBatch(long id, Map<SectionKey, long[]> edits) {
+            this.id = id;
+            this.edits = edits;
+        }
+
+        boolean awaitingRecovery() {
+            return task == null && recoveryFailure != null;
         }
     }
 
@@ -330,6 +456,11 @@ public final class Axis3 implements AutoCloseable {
     private static final class SectionMap {
         private Entry[] slots = new Entry[16];
         private int size;
+
+        void clear() {
+            slots = new Entry[16];
+            size = 0;
+        }
 
         Entry get(SectionKey key) {
             return get(key.x(), key.y(), key.z());

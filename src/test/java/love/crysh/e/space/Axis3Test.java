@@ -36,6 +36,16 @@ final class Axis3Test {
     }
 
     @Test
+    void backgroundSaveKeepsSnapshotAndLaterEditsSeparate() throws IOException, InterruptedException {
+        Axis3Regression.backgroundSave(directory);
+    }
+
+    @Test
+    void failedFinalSaveReleasesStoreLock() throws IOException {
+        Axis3Regression.failedClose(directory);
+    }
+
+    @Test
     void processCrashAtPublishRecoversWholeBatch() throws IOException, InterruptedException {
         Axis3Regression.processCrash(directory);
     }

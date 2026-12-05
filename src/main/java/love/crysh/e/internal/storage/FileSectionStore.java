@@ -55,13 +55,7 @@ public final class FileSectionStore implements AutoCloseable {
     private final CommitHook hook;
     private FileChannel journal;
     private JournalState journalState;
-    private final LinkedHashMap<UUID, FileChannel> readers = new LinkedHashMap<>(16, 0.75f, true);
-    private final LinkedHashMap<Location, Page> pages = new LinkedHashMap<>(32, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Location, Page> eldest) {
-            return size() > MAX_CACHED_PAGES;
-        }
-    };
+    private final ReadSession writerReader;
     private Manifest current;
     private Manifest pending;
 
@@ -72,6 +66,7 @@ public final class FileSectionStore implements AutoCloseable {
         this.lockChannel = lockChannel;
         this.writerLock = writerLock;
         this.hook = hook;
+        this.writerReader = new ReadSession(directory, null);
     }
 
     public static FileSectionStore open(Path directory, CommitHook hook) throws IOException {
@@ -165,7 +160,7 @@ public final class FileSectionStore implements AutoCloseable {
             current = readManifest();
         }
         if (current.root != null) {
-            readPage(current.root);
+            writerReader.readPage(readRoot(), current.root);
         }
         if (journal != null) {
             // A previous process may have exited after writing its marker and before forcing it.
@@ -179,57 +174,16 @@ public final class FileSectionStore implements AutoCloseable {
         }
     }
 
-    public boolean isEmpty() {
-        return current.root == null;
-    }
-
     public boolean needsRecovery() {
         return pending != null;
     }
 
-    public long[] read(SectionKey key) throws IOException {
-        Location location = current.root;
-        while (location != null) {
-            Page page = readPage(location);
-            int index = floorSlot(page.slots, key);
-            if (index < 0) {
-                return null;
-            }
-            Slot slot = page.slots.get(index);
-            if (page.leaf) {
-                return slot.key.equals(key) ? readSection(key, slot.location) : null;
-            }
-            location = slot.location;
-        }
-        return null;
+    public ReadRoot readRoot() {
+        return new ReadRoot(current, journalState == null ? 0 : journalState.end);
     }
 
-    public void scan(int minX, int maxX, Predicate<SectionKey> needed, SectionVisitor visitor) throws IOException {
-        if (current.root == null) {
-            return;
-        }
-        SectionKey low = new SectionKey(minX, SectionKey.MIN, SectionKey.MIN);
-        SectionKey high = new SectionKey(maxX, SectionKey.MAX, SectionKey.MAX);
-        scan(current.root, low, high, needed, visitor);
-    }
-
-    private void scan(Location location, SectionKey low, SectionKey high, Predicate<SectionKey> needed,
-            SectionVisitor visitor) throws IOException {
-        Page page = readPage(location);
-        int start = Math.max(0, floorSlot(page.slots, low));
-        for (int i = start; i < page.slots.size(); i++) {
-            Slot slot = page.slots.get(i);
-            if (slot.key.compareTo(high) > 0) {
-                return;
-            }
-            if (page.leaf) {
-                if (slot.key.compareTo(low) >= 0 && needed.test(slot.key)) {
-                    visitor.visit(slot.key, readSection(slot.key, slot.location));
-                }
-            } else {
-                scan(slot.location, low, high, needed, visitor);
-            }
-        }
+    public ReadSession openReader() {
+        return new ReadSession(directory, readRoot());
     }
 
     /** Each read-only bitmap view supplies a PUT. A null value supplies a DELETE. */
@@ -237,6 +191,7 @@ public final class FileSectionStore implements AutoCloseable {
         if (pending != null) {
             throw new IllegalStateException("Unresolved Axis3 commit");
         }
+        hook.at(CommitStep.BEFORE_WRITE);
         if (journal != null) {
             commitJournal(changed);
             return;
@@ -298,7 +253,7 @@ public final class FileSectionStore implements AutoCloseable {
             }
             edits.add(new Slot(edit.getKey(), record));
         }
-        List<Slot> rewritten = rewrite(current.root, edits, segment, channel, true);
+        List<Slot> rewritten = rewrite(readRoot(), current.root, edits, segment, channel, true);
         while (rewritten.size() > 1) {
             rewritten = writePages(false, rewritten, segment, channel);
         }
@@ -312,10 +267,10 @@ public final class FileSectionStore implements AutoCloseable {
         long sequence = journalState.sequence + 1;
         long slot = journalSlot(sequence);
         long start = (journalState.end + JOURNAL_BLOCK - 1) & -(long) JOURNAL_BLOCK;
+        // Discard an aborted tail. No committed snapshot has references at or above start.
+        writerReader.discardJournalTail(start);
         if (journal.size() > start) {
-            // Discard an aborted tail. No committed snapshot has references at or above start.
             journal.truncate(start);
-            pages.keySet().removeIf(location -> location.segment.equals(JOURNAL_SEGMENT) && location.offset >= start);
         }
         writeJournalMarker(sequence, false);
         journal.position(start);
@@ -345,9 +300,9 @@ public final class FileSectionStore implements AutoCloseable {
         pending = null;
     }
 
-    public boolean recover() throws IOException {
+    public Recovery recover() throws IOException {
         if (pending == null) {
-            return false;
+            throw new IllegalStateException("No Axis3 commit to recover");
         }
         JournalState recovered = journal == null ? null : readJournalState();
         Manifest found = recovered == null ? readManifest() : recovered.manifest;
@@ -355,7 +310,7 @@ public final class FileSectionStore implements AutoCloseable {
             throw new IOException("Unexpected CURRENT during Axis3 commit recovery");
         }
         if (found.root != null) {
-            readPage(found.root);
+            writerReader.readPage(new ReadRoot(found, recovered == null ? 0 : recovered.end), found.root);
         }
         if (recovered != null) {
             journal.force(true);
@@ -367,10 +322,15 @@ public final class FileSectionStore implements AutoCloseable {
         UUID discarded = pending.id;
         current = found;
         pending = null;
+        IOException cleanupFailure = null;
         if (journal == null && !committed) {
-            removeUnpublished(discarded);
+            try {
+                removeUnpublished(discarded);
+            } catch (IOException failure) {
+                cleanupFailure = failure;
+            }
         }
-        return committed;
+        return new Recovery(committed, cleanupFailure);
     }
 
     private JournalState readJournalState() throws IOException {
@@ -448,12 +408,12 @@ public final class FileSectionStore implements AutoCloseable {
         return ((sequence & 1L) == 1 ? 1L : 3L) * JOURNAL_BLOCK;
     }
 
-    private List<Slot> rewrite(Location location, List<Slot> edits, UUID id, FileChannel channel, boolean root)
+    private List<Slot> rewrite(ReadRoot view, Location location, List<Slot> edits, UUID id, FileChannel channel, boolean root)
             throws IOException {
         if (location == null) {
             return writePages(true, edits.stream().filter(slot -> slot.location != null).toList(), id, channel);
         }
-        Page page = readPage(location);
+        Page page = writerReader.readPage(view, location);
         if (page.leaf) {
             NavigableMap<SectionKey, Location> merged = new TreeMap<>();
             for (Slot old : page.slots) {
@@ -479,7 +439,7 @@ public final class FileSectionStore implements AutoCloseable {
             if (start == end) {
                 children.add(child);
             } else {
-                children.addAll(rewrite(child.location, edits.subList(start, end), id, channel, false));
+                children.addAll(rewrite(view, child.location, edits.subList(start, end), id, channel, false));
             }
             start = end;
         }
@@ -504,96 +464,6 @@ public final class FileSectionStore implements AutoCloseable {
             offset += count;
         }
         return result;
-    }
-
-    private Page readPage(Location location) throws IOException {
-        Page cached = pages.get(location);
-        if (cached != null) {
-            return cached;
-        }
-        ByteBuffer payload = readRecord(location, PAGE_MAGIC);
-        if (payload.remaining() < 5) {
-            throw new IOException("Truncated Axis3 index page");
-        }
-        byte kind = payload.get();
-        int count = payload.getInt();
-        if ((kind != 0 && kind != 1) || count <= 0 || count > MAX_PAGE_ENTRIES
-                || payload.remaining() != count * SLOT_BYTES) {
-            throw new IOException("Invalid Axis3 index page");
-        }
-        List<Slot> slots = new ArrayList<>(count);
-        SectionKey previous = null;
-        for (int i = 0; i < count; i++) {
-            SectionKey key = readKey(payload);
-            Location reference = readLocation(payload);
-            if (reference == null || previous != null && previous.compareTo(key) >= 0) {
-                throw new IOException("Invalid slot in Axis3 index page");
-            }
-            slots.add(new Slot(key, reference));
-            previous = key;
-        }
-        Page page = new Page(kind == 1, slots);
-        pages.put(location, page);
-        return page;
-    }
-
-    private long[] readSection(SectionKey key, Location location) throws IOException {
-        ByteBuffer payload = readRecord(location, SECTION_MAGIC);
-        if (payload.remaining() != SECTION_BYTES || !readKey(payload).equals(key)) {
-            throw new IOException("Invalid Axis3 section record for " + key);
-        }
-        long[] words = new long[SECTION_WORDS];
-        long occupied = 0;
-        for (int i = 0; i < words.length; i++) {
-            long word = payload.getLong();
-            words[i] = word;
-            occupied |= word;
-        }
-        if (occupied == 0) {
-            throw new IOException("Empty Axis3 section has a persisted record: " + key);
-        }
-        return words;
-    }
-
-    private ByteBuffer readRecord(Location location, int magic) throws IOException {
-        FileChannel channel = reader(location.segment);
-        ByteBuffer header = buffer(8);
-        readFully(channel, location.offset, header);
-        if (header.getInt() != magic) {
-            throw new IOException("Unexpected record in Axis3 segment " + location.segment);
-        }
-        int bytes = header.getInt();
-        if (bytes <= 0 || bytes > MAX_PAYLOAD || channel.size() - location.offset < 12L + bytes) {
-            throw new IOException("Invalid record length in Axis3 segment " + location.segment);
-        }
-        ByteBuffer payload = buffer(bytes + 4);
-        readFully(channel, location.offset + 8, payload);
-        if (payload.getInt(bytes) != checksum(payload, bytes)) {
-            throw new IOException("Corrupt record in Axis3 segment " + location.segment);
-        }
-        return payload.limit(bytes);
-    }
-
-    private FileChannel reader(UUID segment) throws IOException {
-        if (segment.equals(JOURNAL_SEGMENT)) {
-            if (journal == null) {
-                throw new IOException("Missing Axis3 CURRENT journal");
-            }
-            return journal;
-        }
-        FileChannel existing = readers.get(segment);
-        if (existing != null) {
-            return existing;
-        }
-        if (readers.size() == MAX_OPEN_SEGMENTS) {
-            Iterator<FileChannel> iterator = readers.values().iterator();
-            FileChannel oldest = iterator.next();
-            iterator.remove();
-            oldest.close();
-        }
-        FileChannel channel = FileChannel.open(segmentPath(segment), StandardOpenOption.READ);
-        readers.put(segment, channel);
-        return channel;
     }
 
     private static Location append(UUID id, FileChannel channel, int magic, ByteBuffer payload) throws IOException {
@@ -666,6 +536,10 @@ public final class FileSectionStore implements AutoCloseable {
     }
 
     private Path segmentPath(UUID segment) {
+        return segmentPath(directory, segment);
+    }
+
+    private static Path segmentPath(Path directory, UUID segment) {
         return directory.resolve("segment-" + segment + ".bin");
     }
 
@@ -766,17 +640,221 @@ public final class FileSectionStore implements AutoCloseable {
     @Override
     public void close() throws IOException {
         IOException failure = new IOException("Could not close Axis3 store");
-        for (FileChannel reader : readers.values()) {
-            closeAfterFailure(reader, failure);
-        }
-        readers.clear();
-        pages.clear();
+        closeAfterFailure(writerReader, failure);
         closeAfterFailure(journal, failure);
         closeAfterFailure(directoryChannel, failure);
         closeAfterFailure(writerLock, failure);
         closeAfterFailure(lockChannel, failure);
         if (failure.getSuppressed().length != 0) {
             throw failure;
+        }
+    }
+
+    public static final class ReadRoot {
+        private final Manifest manifest;
+        private final long journalEnd;
+
+        private ReadRoot(Manifest manifest, long journalEnd) {
+            this.manifest = manifest;
+            this.journalEnd = journalEnd;
+        }
+    }
+
+    public record Recovery(boolean committed, IOException cleanupFailure) {
+    }
+
+    /** A read-only root and its own handles and page cache. Used serially by its owner. */
+    public static final class ReadSession implements AutoCloseable {
+        private final Path directory;
+        private FileChannel journalReader;
+        private ReadRoot root;
+        private final LinkedHashMap<UUID, FileChannel> readers = new LinkedHashMap<>(16, 0.75f, true);
+        private final LinkedHashMap<Location, Page> pages = new LinkedHashMap<>(32, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Location, Page> eldest) {
+                return size() > MAX_CACHED_PAGES;
+            }
+        };
+
+        private ReadSession(Path directory, ReadRoot root) {
+            this.directory = directory;
+            this.root = root;
+        }
+
+        public void moveTo(ReadRoot root) {
+            this.root = root;
+        }
+
+        public boolean isEmpty() {
+            return root.manifest.root == null;
+        }
+
+        public long[] read(SectionKey key) throws IOException {
+            ReadRoot view = root;
+            Location location = view.manifest.root;
+            while (location != null) {
+                Page page = readPage(view, location);
+                int index = floorSlot(page.slots, key);
+                if (index < 0) {
+                    return null;
+                }
+                Slot slot = page.slots.get(index);
+                if (page.leaf) {
+                    return slot.key.equals(key) ? readSection(view, key, slot.location) : null;
+                }
+                location = slot.location;
+            }
+            return null;
+        }
+
+        public void scan(int minX, int maxX, Predicate<SectionKey> needed, SectionVisitor visitor) throws IOException {
+            ReadRoot view = root;
+            if (view.manifest.root == null) {
+                return;
+            }
+            SectionKey low = new SectionKey(minX, SectionKey.MIN, SectionKey.MIN);
+            SectionKey high = new SectionKey(maxX, SectionKey.MAX, SectionKey.MAX);
+            scan(view, view.manifest.root, low, high, needed, visitor);
+        }
+
+        private void scan(ReadRoot view, Location location, SectionKey low, SectionKey high, Predicate<SectionKey> needed,
+                SectionVisitor visitor) throws IOException {
+            Page page = readPage(view, location);
+            int start = Math.max(0, floorSlot(page.slots, low));
+            for (int i = start; i < page.slots.size(); i++) {
+                Slot slot = page.slots.get(i);
+                if (slot.key.compareTo(high) > 0) {
+                    return;
+                }
+                if (page.leaf) {
+                    if (slot.key.compareTo(low) >= 0 && needed.test(slot.key)) {
+                        visitor.visit(slot.key, readSection(view, slot.key, slot.location));
+                    }
+                } else {
+                    scan(view, slot.location, low, high, needed, visitor);
+                }
+            }
+        }
+
+        private Page readPage(ReadRoot view, Location location) throws IOException {
+            checkJournalRange(view, location, 8);
+            Page cached = pages.get(location);
+            if (cached != null) {
+                return cached;
+            }
+            ByteBuffer payload = readRecord(view, location, PAGE_MAGIC);
+            if (payload.remaining() < 5) {
+                throw new IOException("Truncated Axis3 index page");
+            }
+            byte kind = payload.get();
+            int count = payload.getInt();
+            if ((kind != 0 && kind != 1) || count <= 0 || count > MAX_PAGE_ENTRIES
+                    || payload.remaining() != count * SLOT_BYTES) {
+                throw new IOException("Invalid Axis3 index page");
+            }
+            List<Slot> slots = new ArrayList<>(count);
+            SectionKey previous = null;
+            for (int i = 0; i < count; i++) {
+                SectionKey key = readKey(payload);
+                Location reference = readLocation(payload);
+                if (reference == null || previous != null && previous.compareTo(key) >= 0) {
+                    throw new IOException("Invalid slot in Axis3 index page");
+                }
+                slots.add(new Slot(key, reference));
+                previous = key;
+            }
+            Page page = new Page(kind == 1, slots);
+            pages.put(location, page);
+            return page;
+        }
+
+        private long[] readSection(ReadRoot view, SectionKey key, Location location) throws IOException {
+            ByteBuffer payload = readRecord(view, location, SECTION_MAGIC);
+            if (payload.remaining() != SECTION_BYTES || !readKey(payload).equals(key)) {
+                throw new IOException("Invalid Axis3 section record for " + key);
+            }
+            long[] words = new long[SECTION_WORDS];
+            long occupied = 0;
+            for (int i = 0; i < words.length; i++) {
+                long word = payload.getLong();
+                words[i] = word;
+                occupied |= word;
+            }
+            if (occupied == 0) {
+                throw new IOException("Empty Axis3 section has a persisted record: " + key);
+            }
+            return words;
+        }
+
+        private ByteBuffer readRecord(ReadRoot view, Location location, int magic) throws IOException {
+            checkJournalRange(view, location, 8);
+            FileChannel channel = reader(location.segment);
+            ByteBuffer header = buffer(8);
+            readFully(channel, location.offset, header);
+            if (header.getInt() != magic) {
+                throw new IOException("Unexpected record in Axis3 segment " + location.segment);
+            }
+            int bytes = header.getInt();
+            if (bytes <= 0 || bytes > MAX_PAYLOAD || channel.size() - location.offset < 12L + bytes) {
+                throw new IOException("Invalid record length in Axis3 segment " + location.segment);
+            }
+            checkJournalRange(view, location, 12L + bytes);
+            ByteBuffer payload = buffer(bytes + 4);
+            readFully(channel, location.offset + 8, payload);
+            if (payload.getInt(bytes) != checksum(payload, bytes)) {
+                throw new IOException("Corrupt record in Axis3 segment " + location.segment);
+            }
+            return payload.limit(bytes);
+        }
+
+        private FileChannel reader(UUID segment) throws IOException {
+            if (segment.equals(JOURNAL_SEGMENT)) {
+                if (journalReader == null || !journalReader.isOpen()) {
+                    journalReader = FileChannel.open(directory.resolve("CURRENT"), StandardOpenOption.READ);
+                }
+                return journalReader;
+            }
+            FileChannel existing = readers.get(segment);
+            if (existing != null) {
+                if (existing.isOpen()) {
+                    return existing;
+                }
+                readers.remove(segment);
+            }
+            if (readers.size() == MAX_OPEN_SEGMENTS) {
+                Iterator<FileChannel> iterator = readers.values().iterator();
+                FileChannel oldest = iterator.next();
+                iterator.remove();
+                oldest.close();
+            }
+            FileChannel channel = FileChannel.open(segmentPath(directory, segment), StandardOpenOption.READ);
+            readers.put(segment, channel);
+            return channel;
+        }
+
+        private static void checkJournalRange(ReadRoot view, Location location, long bytes) throws IOException {
+            if (location.segment.equals(JOURNAL_SEGMENT)
+                    && (location.offset < JOURNAL_DATA_START || view.journalEnd - location.offset < bytes)) {
+                throw new IOException("Axis3 record is outside the confirmed journal range");
+            }
+        }
+
+        private void discardJournalTail(long start) {
+            pages.keySet().removeIf(location -> location.segment.equals(JOURNAL_SEGMENT) && location.offset >= start);
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOException failure = new IOException("Could not close Axis3 read session");
+            for (FileChannel reader : readers.values()) {
+                closeAfterFailure(reader, failure);
+            }
+            readers.clear();
+            pages.clear();
+            closeAfterFailure(journalReader, failure);
+            if (failure.getSuppressed().length != 0) {
+                throw failure;
+            }
         }
     }
 
@@ -796,6 +874,7 @@ public final class FileSectionStore implements AutoCloseable {
     }
 
     public enum CommitStep {
+        BEFORE_WRITE,
         BEFORE_PUBLISH, AFTER_PUBLISH
     }
 

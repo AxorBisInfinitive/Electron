@@ -16,6 +16,9 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -47,6 +50,8 @@ public final class Axis3Regression {
         saveAndReopen(directory.resolve("reopen"));
         regionFailure(directory.resolve("region-failure"));
         recoverCommit(directory.resolve("recover"));
+        backgroundSave(directory.resolve("background"));
+        failedClose(directory.resolve("failed-close"));
         processCrash(directory.resolve("crash"));
         System.out.println("Axis3 regressions passed");
     }
@@ -243,17 +248,98 @@ public final class Axis3Regression {
                 failAt.set(step);
                 expectIOException(axis::save);
                 check(axis.get(A) && !axis.get(B), "pending view keeps dirty contents");
-                expectIOException(() -> axis.set(A, false));
-                expectIOException(() -> axis.updateRegion(B, 0));
-                axis.setCacheCapacity(0);
-                axis.save();
                 axis.set(A, false);
-                axis.set(A, true);
+                axis.set(B, true);
+                axis.set(Vec3.of(32, 0, 0), true);
+                axis.updateRegion(B, 0);
+                axis.setCacheCapacity(0);
                 axis.save();
             }
             try (Axis3 axis = Axis3.open(store)) {
-                check(axis.get(A) && !axis.get(B), "retry persists the complete batch");
+                check(!axis.get(A) && axis.get(B) && axis.get(Vec3.of(32, 0, 0)),
+                        "retry must preserve changes made after the failed batch");
             }
+        }
+    }
+
+    static void backgroundSave(Path directory) throws IOException, InterruptedException {
+        Vec3 cold = Vec3.of(32, 0, 0);
+        Vec3 later = Vec3.of(48, 0, 0);
+        Vec3 otherBit = Vec3.of(1, 0, 0);
+        AtomicBoolean pause = new AtomicBoolean();
+        CountDownLatch beforeWrite = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try (Axis3 axis = Axis3.open(directory, step -> {
+            if (step == FileSectionStore.CommitStep.BEFORE_WRITE && pause.compareAndSet(true, false)) {
+                beforeWrite.countDown();
+                try {
+                    if (!resume.await(10, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting for test edits");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Storage thread interrupted", e);
+                }
+            }
+        })) {
+            axis.set(B, true);
+            axis.set(cold, true);
+            axis.save();
+            axis.setCacheCapacity(0);
+            axis.updateRegion(A, 1);
+            updateBatch(axis);
+            for (int i = 0; i < 520; i++) {
+                axis.set(Vec3.of(16000 + 16 * i, 0, 0), true);
+            }
+            pause.set(true);
+            axis.requestSave();
+            axis.serviceSaves();
+            try {
+                check(beforeWrite.await(10, TimeUnit.SECONDS), "worker reached the pre-encoding latch");
+                axis.set(A, false);
+                axis.set(otherBit, true);
+                axis.set(otherBit, false);
+                axis.set(B, true);
+                axis.set(later, true);
+                axis.updateRegion(cold, 0);
+                axis.requestSave();
+                axis.requestSave();
+                axis.serviceSaves();
+                check(!axis.get(A) && axis.get(B) && axis.get(cold) && axis.get(later),
+                        "live writes, tombstones and cold reads remain accessible while the writer is blocked");
+            } finally {
+                resume.countDown();
+            }
+            axis.save();
+            check(!axis.get(A) && !axis.get(otherBit) && axis.get(B), "the final barrier commits the later changes");
+        }
+        // The only PUT for A belongs to the first batch. The later batch writes a DELETE.
+        SectionRecord frozen = findSectionRecord(directory, A);
+        byte[] contents = Files.readAllBytes(frozen.file);
+        int firstWordOffset = (int) frozen.checksumOffset - Section.WORD_COUNT * Long.BYTES;
+        check(ByteBuffer.wrap(contents).order(ByteOrder.LITTLE_ENDIAN).getLong(firstWordOffset) == 1,
+                "the pre-encoding edits must not mutate the frozen bitmap");
+        try (Axis3 axis = Axis3.open(directory)) {
+            check(!axis.get(A) && !axis.get(otherBit) && axis.get(B) && axis.get(cold) && axis.get(later)
+                    && axis.get(Vec3.of(16000 + 16 * 519, 0, 0)), "both batches survive reopen");
+        }
+    }
+
+    static void failedClose(Path directory) throws IOException {
+        Axis3 axis = Axis3.open(directory, step -> {
+            if (step == FileSectionStore.CommitStep.BEFORE_PUBLISH) {
+                throw new IOException("injected final save failure");
+            }
+        });
+        axis.set(A, true);
+        expectIOException(axis::close);
+        axis.close();
+        try (Axis3 reopened = Axis3.open(directory)) {
+            check(!reopened.get(A), "failed close releases the lock and keeps the old root");
+            reopened.set(B, true);
+        }
+        try (Axis3 reopened = Axis3.open(directory)) {
+            check(reopened.get(B), "the store remains writable after a failed close");
         }
     }
 

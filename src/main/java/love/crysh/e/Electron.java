@@ -1,23 +1,21 @@
 package love.crysh.e;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Path;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import love.crysh.e.space.Axis3;
 
 public final class Electron {
+    private static final Logger LOGGER = LoggerFactory.getLogger(Electron.class);
     private static final Path DEFAULT_AXIS_DIRECTORY = Path.of("axis3");
     private static final long SAVE_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(5);
-
-    /**
-     * 关闭钩子等待主线程收尾的上限。
-     */
     private static final long SHUTDOWN_WAIT_MILLIS = 10_000;
 
     private static volatile int tickCount;
@@ -43,79 +41,51 @@ public final class Electron {
         }
 
         Thread owner = Thread.currentThread();
+        CountDownLatch stopped = new CountDownLatch(1);
         Thread shutdownHook = new Thread(() -> {
             owner.interrupt();
             try {
-                owner.join(SHUTDOWN_WAIT_MILLIS);
+                stopped.await(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }, "electron-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
-        try {
-            Axis3 axis = awaitStorage(() -> Axis3.open(directory));
-            Closeable closeAxis = () -> awaitStorage(() -> {
-                axis.close();
-                return null;
-            });
-            try (closeAxis) {
-                long lastSave = System.nanoTime();
-                while (!Thread.currentThread().isInterrupted()) {
-                    if (System.nanoTime() - lastSave >= SAVE_INTERVAL_NANOS) {
-                        awaitStorage(() -> {
-                            axis.save();
-                            return null;
-                        });
-                        lastSave = System.nanoTime();
-                        if (Thread.currentThread().isInterrupted()) {
-                            break;
-                        }
-                    }
-                    try {
-                        ElectronTick.tick(axis);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                    tickCount++;
+        try (Axis3 axis = Axis3.open(directory)) {
+            long lastRequest = System.nanoTime();
+            while (!Thread.currentThread().isInterrupted()) {
+                long now = System.nanoTime();
+                if (now - lastRequest >= SAVE_INTERVAL_NANOS) {
+                    axis.requestSave();
+                    lastRequest = now;
                 }
+                try {
+                    axis.serviceSaves();
+                } catch (IOException e) {
+                    LOGGER.warn("Axis3 background save failed", e);
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                try {
+                    ElectronTick.tick(axis);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (ClosedByInterruptException e) {
+                    if (!Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    break;
+                }
+                tickCount++;
             }
         } finally {
+            stopped.countDown();
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
             } catch (IllegalStateException e) {
-                // 关闭序列已在进行，钩子正在或已经执行，无需移除
-            }
-        }
-    }
-
-    private static <T> T awaitStorage(Callable<T> operation) throws IOException {
-        FutureTask<T> task = new FutureTask<>(operation);
-        Thread.startVirtualThread(task);
-        boolean interrupted = false;
-        try {
-            while (true) {
-                try {
-                    return task.get();
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                } catch (ExecutionException e) {
-                    Throwable cause = e.getCause();
-                    if (cause instanceof IOException io) {
-                        throw io;
-                    }
-                    if (cause instanceof RuntimeException runtime) {
-                        throw runtime;
-                    }
-                    if (cause instanceof Error error) {
-                        throw error;
-                    }
-                    throw new IOException("Axis3 storage operation failed", cause);
-                }
-            }
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
+                // The JVM is already running its shutdown hooks.
             }
         }
     }

@@ -2,7 +2,6 @@ package love.crysh.e.space;
 
 import love.crysh.e.coordinate.Vec3;
 
-import java.nio.LongBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -11,7 +10,7 @@ public final class Section {
     public static final int VOLUME = 4096;
     public static final int WORD_COUNT = 64;
 
-    private final long[] data;
+    private long[] data;
     private int trueCount;
     private boolean dirty;
 
@@ -70,10 +69,17 @@ public final class Section {
     }
 
     boolean setAt(int index, boolean value) {
+        return setAt(index, value, null);
+    }
+
+    boolean setAt(int index, boolean value, long[] frozenWords) {
         int word = index >>> 6;
         long mask = 1L << (index & 63);
         if (((data[word] & mask) != 0) == value) {
             return false;
+        }
+        if (data == frozenWords) {
+            data = data.clone();
         }
         data[word] ^= mask;
         trueCount += value ? 1 : -1;
@@ -85,8 +91,8 @@ public final class Section {
         dirty = false;
     }
 
-    LongBuffer wordsForSave() {
-        return LongBuffer.wrap(data).asReadOnlyBuffer();
+    long[] wordsForSave() {
+        return data;
     }
 
     static Section fromStoredWords(long[] words) {
